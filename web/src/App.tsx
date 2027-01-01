@@ -112,7 +112,9 @@ export function App() {
   // it, Tab cycles within the drawer + scrim, Escape closes and focus returns
   // to the menu trigger. The closed drawer is visibility:hidden (CSS), so it
   // is out of the tab order and the accessibility tree; the main column is
-  // inert while open so the background is unreachable.
+  // inert while open so the background is unreachable. One window listener
+  // covers both dispatch paths: a keydown on document bubbles up to window,
+  // and one dispatched directly on window targets it.
   useEffect(() => {
     if (!menuOpen) return;
     const sidebar = document.getElementById("app-sidebar");
@@ -149,9 +151,9 @@ export function App() {
         first?.focus();
       }
     };
-    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
-      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKeyDown);
       // Restore focus to the trigger when the drawer closes while focus was
       // inside it (Escape, scrim click, or a hidden focused element).
       const active = document.activeElement;
@@ -185,6 +187,12 @@ export function App() {
    */
   const openApprovals = useCallback(() => navigate("/approvals"), [navigate]);
 
+  // Session and health bootstrap share one cancelled flag: both probes fly
+  // from the first render, and an unmount cancels both late answers. Health
+  // is public, so it is probed before sign-in too. It answers two questions
+  // the bundle cannot: whether builds are faked (`mock`) and which product
+  // version is actually running — the console shows the Hub's version, never
+  // a hardcoded one, so a release needs no console rebuild.
   useEffect(() => {
     let cancelled = false;
 
@@ -199,17 +207,6 @@ export function App() {
         if (!cancelled) setAuth({ status: "anonymous" });
       });
 
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  // Health is public, so it is probed before sign-in too. It answers two
-  // questions the bundle cannot: whether builds are faked (`mock`) and which
-  // product version is actually running — the console shows the Hub's version,
-  // never a hardcoded one, so a release needs no console rebuild.
-  useEffect(() => {
-    let cancelled = false;
     fetchHealth()
       .then((next) => {
         if (!cancelled) setHealth(next);
@@ -229,17 +226,6 @@ export function App() {
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
-
-  useEffect(() => {
-    if (!menuOpen) return;
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenuOpen(false);
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [menuOpen]);
 
   useEffect(() => {
     const onUnauthorized = () => {

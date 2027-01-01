@@ -109,6 +109,12 @@ export interface FakeNavigator {
    */
   malformedArtifact: boolean;
   /**
+   * F14 tests: when set, the screenshot-artifact route answers 200 with
+   * this body instead of the well-formed default (strict descriptor
+   * unknown-key / ok-normalization tests).
+   */
+  screenshotArtifactAnswer: Record<string, unknown> | null;
+  /**
    * When set, the close route answers 500 without recording the call
    * (fail-closed teardown tests: the local teardown must not depend on the
    * navigator close succeeding).
@@ -201,6 +207,54 @@ export interface FakeNavigator {
    * error-code mapping tests, e.g. download_failed).
    */
   failDownloadsCode: string | null;
+  /**
+   * HITP Phase 1 PR 3: every takeover-state request body the fake received
+   * ({ sessionId, active }).
+   */
+  takeoverStateBodies: Array<{ sessionId: string; active: boolean }>;
+  /**
+   * HITP Phase 1 PR 3: when set, the takeover-state route answers
+   * 500 {error: <code>} instead of succeeding (claim fail-closed tests).
+   */
+  failTakeoverStateCode: string | null;
+  /**
+   * HITP Phase 1 PR 3: when set, the takeover-state route waits on this
+   * promise before answering (the state change is already recorded). Tests
+   * use it to hold a claim's navigator call in flight while a concurrent
+   * close/cancel/request fires.
+   */
+  takeoverStateGate: Promise<void> | null;
+  /**
+   * HITP Phase 1 PR 4: every live-frame request the fake received
+   * ({ sessionId, quality?, lastSha256? }).
+   */
+  liveFrameBodies: Array<{ sessionId: string; quality?: number; lastSha256?: string }>;
+  /**
+   * HITP Phase 1 PR 4: the live-frame answer mode — "frame" (binary JPEG +
+   * X-Frame-* headers), "unchanged" (JSON when the request's lastSha256
+   * matches the frame digest, else a frame) or "suppressed" (JSON reason,
+   * zero pixel bytes).
+   */
+  liveFrameMode: "frame" | "unchanged" | "suppressed";
+  /**
+   * HITP Phase 1 PR 4: the frame digest override (null derives the sha256
+   * from the current liveFrameJpeg bytes at request time).
+   */
+  liveFrameSha256: string | null;
+  /** HITP Phase 1 PR 4: the frame dimensions the fake answers (CSS px). */
+  liveFrameWidth: number;
+  liveFrameHeight: number;
+  /** HITP Phase 1 PR 4: the JPEG bytes the fake answers. */
+  liveFrameJpeg: Uint8Array;
+  /** HITP Phase 1 PR 4: the suppressed reason (default "sensitive"). */
+  liveFrameSuppressedReason: string;
+  /** HITP Phase 1 PR 4: every operator-input event the fake received. */
+  operatorInputBodies: Array<{ sessionId: string; event: Record<string, unknown> }>;
+  /**
+   * HITP Phase 1 PR 4: when set, the operator-input route answers
+   * 422 {error: <code>} instead of succeeding (shortcut_blocked tests).
+   */
+  failOperatorInputCode: string | null;
   stop: () => Promise<void>;
 }
 
@@ -227,6 +281,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     failActCode: null as string | null,
     failScreenshotCode: null as string | null,
     malformedArtifact: false,
+    screenshotArtifactAnswer: null as Record<string, unknown> | null,
     failClose: false,
     closeRecording: null as MediaArtifactDescriptor | null,
     challengeState: null as { detected: boolean; kind: string | null } | null,
@@ -244,6 +299,15 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     closeAnswer: null as Record<string, unknown> | null,
     downloadsList: [] as DownloadArtifactDescriptor[],
     failDownloadsCode: null as string | null,
+    failTakeoverStateCode: null as string | null,
+    takeoverStateGate: null as Promise<void> | null,
+    liveFrameMode: "frame" as "frame" | "unchanged" | "suppressed",
+    liveFrameSha256: null as string | null,
+    liveFrameWidth: 800,
+    liveFrameHeight: 600,
+    liveFrameJpeg: Buffer.from("fake-jpeg-frame") as Uint8Array,
+    liveFrameSuppressedReason: "sensitive",
+    failOperatorInputCode: null as string | null,
     artifactStatusOverride: null as number | null,
     artifactStall: false,
     artifactStreamCancelled: false,
@@ -255,6 +319,9 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
   const closeBodies: Array<Record<string, unknown>> = [];
   const deletedProfiles: string[] = [];
   const gcKeepLists: string[][] = [];
+  const takeoverStateBodies: Array<{ sessionId: string; active: boolean }> = [];
+  const liveFrameBodies: Array<{ sessionId: string; quality?: number; lastSha256?: string }> = [];
+  const operatorInputBodies: Array<{ sessionId: string; event: Record<string, unknown> }> = [];
   const sessions = new Set<string>();
   const sessionUrls = new Map<string, string>();
 
@@ -401,7 +468,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         );
       }
       const m =
-        /^\/sessions\/([^/]+)\/(navigate|reload|snapshot|act|fill-secret|screenshot|screenshot-artifact|downloads|close|url)$/.exec(
+        /^\/sessions\/([^/]+)\/(navigate|reload|snapshot|act|fill-secret|screenshot|screenshot-artifact|downloads|close|url|takeover-state|live-frame|operator-input)$/.exec(
           url.pathname,
         );
       if (m) {
@@ -529,6 +596,9 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
                 { status: 500 },
               );
             }
+            if (state.screenshotArtifactAnswer !== null) {
+              return Response.json(state.screenshotArtifactAnswer);
+            }
             if (state.malformedArtifact) {
               // Well-formed envelope, malformed descriptor (bad id shape).
               return Response.json({
@@ -580,6 +650,79 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
               ...(state.closeRecording !== null ? { recording: state.closeRecording } : {}),
               ...(state.closeProfileSaved ? { profileSaved: true } : {}),
             });
+          case "takeover-state": {
+            // HITP Phase 1 PR 2/3: the fake records the requested state and
+            // answers the echo shape the real navigator answers.
+            const b = (body ?? {}) as { active?: boolean };
+            takeoverStateBodies.push({ sessionId, active: b.active === true });
+            if (state.failTakeoverStateCode !== null) {
+              return Response.json(
+                { error: state.failTakeoverStateCode, message: "takeover-state refused" },
+                { status: 500 },
+              );
+            }
+            // Test seam: hold the answer while the state change is already
+            // recorded (claim-await race tests).
+            {
+              const gate = state.takeoverStateGate;
+              if (gate !== null) await gate;
+            }
+            return Response.json({ ok: true, active: b.active === true });
+          }
+          case "live-frame": {
+            // HITP Phase 1 PR 4: the fake answers the three live-frame shapes
+            // (binary JPEG + X-Frame-* headers, unchanged JSON, suppressed
+            // JSON) per the configured mode. Pixel bytes never appear in any
+            // log — only the recorded request metadata above.
+            const b = (body ?? {}) as { quality?: number; lastSha256?: string };
+            liveFrameBodies.push({
+              sessionId,
+              ...(b.quality !== undefined ? { quality: b.quality } : {}),
+              ...(b.lastSha256 !== undefined ? { lastSha256: b.lastSha256 } : {}),
+            });
+            const jpeg = state.liveFrameJpeg;
+            const sha256 = state.liveFrameSha256 ?? createHash("sha256").update(jpeg).digest("hex");
+            if (state.liveFrameMode === "suppressed") {
+              return Response.json({
+                kind: "suppressed",
+                reason: state.liveFrameSuppressedReason,
+              });
+            }
+            if (state.liveFrameMode === "unchanged" && b.lastSha256 === sha256) {
+              return Response.json({
+                kind: "unchanged",
+                sha256,
+                width: state.liveFrameWidth,
+                height: state.liveFrameHeight,
+              });
+            }
+            return new Response(jpeg, {
+              status: 200,
+              headers: {
+                "content-type": "image/jpeg",
+                "content-length": String(jpeg.length),
+                "cache-control": "no-store",
+                "x-frame-sha256": sha256,
+                "x-frame-width": String(state.liveFrameWidth),
+                "x-frame-height": String(state.liveFrameHeight),
+              },
+            });
+          }
+          case "operator-input": {
+            // HITP Phase 1 PR 4: the fake records the event and answers
+            // { ok: true }, or the configured structured refusal.
+            operatorInputBodies.push({
+              sessionId,
+              event: (body ?? {}) as Record<string, unknown>,
+            });
+            if (state.failOperatorInputCode !== null) {
+              return Response.json(
+                { error: state.failOperatorInputCode, message: "operator input refused" },
+                { status: 422 },
+              );
+            }
+            return Response.json({ ok: true });
+          }
         }
       }
       return Response.json({ error: "not_found" }, { status: 404 });
@@ -678,6 +821,63 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     set failDownloadsCode(v: string | null) {
       state.failDownloadsCode = v;
     },
+    takeoverStateBodies,
+    get failTakeoverStateCode() {
+      return state.failTakeoverStateCode;
+    },
+    set failTakeoverStateCode(v: string | null) {
+      state.failTakeoverStateCode = v;
+    },
+    get takeoverStateGate() {
+      return state.takeoverStateGate;
+    },
+    set takeoverStateGate(v: Promise<void> | null) {
+      state.takeoverStateGate = v;
+    },
+    liveFrameBodies,
+    get liveFrameMode() {
+      return state.liveFrameMode;
+    },
+    set liveFrameMode(v: "frame" | "unchanged" | "suppressed") {
+      state.liveFrameMode = v;
+    },
+    get liveFrameSha256() {
+      return state.liveFrameSha256;
+    },
+    set liveFrameSha256(v: string | null) {
+      state.liveFrameSha256 = v;
+    },
+    get liveFrameWidth() {
+      return state.liveFrameWidth;
+    },
+    set liveFrameWidth(v: number) {
+      state.liveFrameWidth = v;
+    },
+    get liveFrameHeight() {
+      return state.liveFrameHeight;
+    },
+    set liveFrameHeight(v: number) {
+      state.liveFrameHeight = v;
+    },
+    get liveFrameJpeg() {
+      return state.liveFrameJpeg;
+    },
+    set liveFrameJpeg(v: Uint8Array) {
+      state.liveFrameJpeg = v;
+    },
+    get liveFrameSuppressedReason() {
+      return state.liveFrameSuppressedReason;
+    },
+    set liveFrameSuppressedReason(v: string) {
+      state.liveFrameSuppressedReason = v;
+    },
+    operatorInputBodies,
+    get failOperatorInputCode() {
+      return state.failOperatorInputCode;
+    },
+    set failOperatorInputCode(v: string | null) {
+      state.failOperatorInputCode = v;
+    },
     get closeRecording() {
       return state.closeRecording;
     },
@@ -748,6 +948,12 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set malformedArtifact(v: boolean) {
       state.malformedArtifact = v;
+    },
+    get screenshotArtifactAnswer() {
+      return state.screenshotArtifactAnswer;
+    },
+    set screenshotArtifactAnswer(v: Record<string, unknown> | null) {
+      state.screenshotArtifactAnswer = v;
     },
     get failClose() {
       return state.failClose;

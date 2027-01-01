@@ -10,7 +10,7 @@ import type {
   ProviderSecretMeta,
   SecretProvider,
 } from "../src/core/providers/port";
-import { runProcess, sanitizeDiagnostic } from "../src/core/providers/process";
+import { sanitizeDiagnostic } from "../src/core/providers/process";
 import { createProviderRegistry } from "../src/core/providers/registry";
 import { createSingleFlight } from "../src/core/providers/singleflight";
 import { getBindingView, syncSourcePresence } from "../src/features/external";
@@ -389,26 +389,6 @@ describe("process transport hygiene", () => {
     const out = sanitizeDiagnostic(`${prefix} ${secret} tail`, [secret]);
     expect(out).not.toContain("MY_SUPER_SECRET");
     expect(out.length).toBeLessThanOrEqual(300);
-  });
-
-  test("runProcess kills subprocess on oversize output", async () => {
-    const res = await runProcess({
-      argv: [process.execPath, "-e", "process.stdout.write('A'.repeat(20000))"],
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
-      timeoutMs: 5_000,
-      outputCapBytes: 1024,
-    });
-    expect(res.kind).toBe("size");
-  });
-
-  test("runProcess kills subprocess on timeout", async () => {
-    const res = await runProcess({
-      argv: [process.execPath, "-e", "setTimeout(() => {}, 10000)"],
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
-      timeoutMs: 120,
-      outputCapBytes: 4096,
-    });
-    expect(res.kind).toBe("timeout");
   });
 });
 

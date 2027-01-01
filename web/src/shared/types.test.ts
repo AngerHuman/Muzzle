@@ -9,14 +9,16 @@ import {
   SECRET_FIELDS_BY_TYPE,
   SECRET_TYPES,
 } from "@muzzle/protocol/vocabulary";
-import { exclave, posture, sudoState } from "../../test/fixtures";
+import { exclave, exclaveSession, opLogEntry, posture, sudoState } from "../../test/fixtures";
 import type { ExclaveRecord, ExclaveSudoState, SecretDraft } from "./types";
 import {
   canPostureElevate,
   deriveExclavePresence,
   draftToCreateBody,
   draftToPatchBody,
+  isAdminOperationProjection,
   isExclaveRecord,
+  isExclaveSession,
   isExclaveSudoState,
   isOpLogEntry,
   isSecretRecord,
@@ -521,5 +523,288 @@ describe("SECRET_FIELDS derivation from the protocol dictionary (0.10.14 T44)", 
     ]);
     expect(SECRET_FIELDS.text[0]?.label).toBe("Value");
     expect(SECRET_FIELDS.note[0]?.label).toBe("Note");
+  });
+});
+
+describe("wire guards, DTO-backed characterization (CR17-02)", () => {
+  // Every vector below pins the accept/reject behavior the handwritten guards
+  // had before the @muzzle/validator migration, field by field.
+
+  test("isExclaveRecord: optional fields tolerate absent/null, required ones do not", () => {
+    const base = exclave();
+    expect(isExclaveRecord(base)).toBe(true);
+    // Optional nullable strings: absent, null or string all pass.
+    expect(isExclaveRecord({ ...base, lastSeenAt: undefined })).toBe(true);
+    expect(isExclaveRecord({ ...base, lastSeenAt: null })).toBe(true);
+    expect(isExclaveRecord({ ...base, lastSeenAt: "2026-11-27T09:00:00.000Z" })).toBe(true);
+    expect(isExclaveRecord({ ...base, lastSeenAt: 7 })).toBe(false);
+    // Optional boolean: absent or boolean, never null.
+    expect(isExclaveRecord({ ...base, connected: undefined })).toBe(true);
+    expect(isExclaveRecord({ ...base, connected: null })).toBe(false);
+    expect(isExclaveRecord({ ...base, connected: "yes" })).toBe(false);
+    // Optional number: finite only.
+    expect(isExclaveRecord({ ...base, activeSessions: undefined })).toBe(true);
+    expect(isExclaveRecord({ ...base, activeSessions: null })).toBe(false);
+    expect(isExclaveRecord({ ...base, activeSessions: Number.NaN })).toBe(false);
+    expect(isExclaveRecord({ ...base, activeSessions: 3 })).toBe(true);
+    // Required numbers keep the old typeof semantics (NaN was never rejected).
+    expect(isExclaveRecord({ ...base, sizeBytes: Number.NaN })).toBe(true);
+    expect(isExclaveRecord({ ...base, sizeBytes: "1" })).toBe(false);
+    // Required strings.
+    expect(isExclaveRecord({ ...base, name: undefined })).toBe(false);
+    expect(isExclaveRecord({ ...base, name: null })).toBe(false);
+  });
+
+  test("isExclaveRecord: enums and pass-through fields", () => {
+    const base = exclave();
+    expect(isExclaveRecord({ ...base, status: "revoked" })).toBe(true);
+    expect(isExclaveRecord({ ...base, status: "banana" })).toBe(false);
+    expect(isExclaveRecord({ ...base, target: "bun-darwin-arm64" })).toBe(true);
+    expect(isExclaveRecord({ ...base, target: "nope" })).toBe(false);
+    // updateStatus: absent or a known status; null is not a status.
+    expect(isExclaveRecord({ ...base, updateStatus: undefined })).toBe(true);
+    expect(isExclaveRecord({ ...base, updateStatus: "staged" })).toBe(true);
+    expect(isExclaveRecord({ ...base, updateStatus: "banana" })).toBe(false);
+    expect(isExclaveRecord({ ...base, updateStatus: null })).toBe(false);
+    // The sudo projection is passed through unvalidated (unknown key).
+    expect(isExclaveRecord({ ...base, sudo: { enabled: "yes" } })).toBe(true);
+  });
+
+  test("isExclaveSession: the nullable fields require their key (null or string)", () => {
+    const base = exclaveSession();
+    expect(isExclaveSession(base)).toBe(true);
+    expect(isExclaveSession({ ...base, exclaveName: null })).toBe(true);
+    expect(isExclaveSession({ ...base, exclaveName: "laptop" })).toBe(true);
+    // An absent key fails — the server always sends these keys.
+    const { exclaveName: _drop, ...missing } = base;
+    expect(isExclaveSession(missing)).toBe(false);
+    expect(isExclaveSession({ ...base, exclaveName: undefined })).toBe(false);
+    expect(isExclaveSession({ ...base, exclaveName: 7 })).toBe(false);
+    // durationSeconds: null or number, key required.
+    expect(isExclaveSession({ ...base, durationSeconds: 12 })).toBe(true);
+    expect(isExclaveSession({ ...base, durationSeconds: "12" })).toBe(false);
+    const { durationSeconds: _dropDuration, ...noDuration } = base;
+    expect(isExclaveSession(noDuration)).toBe(false);
+  });
+
+  test("isOpLogEntry: opId required-nullable, sourceId tolerant of absence", () => {
+    const base = opLogEntry();
+    expect(isOpLogEntry(base)).toBe(true);
+    expect(isOpLogEntry({ ...base, opId: null })).toBe(true);
+    expect(isOpLogEntry({ ...base, opId: 7 })).toBe(true);
+    expect(isOpLogEntry({ ...base, opId: 7.5 })).toBe(false);
+    expect(isOpLogEntry({ ...base, opId: "7" })).toBe(false);
+    const { opId: _drop, ...noOpId } = base;
+    expect(isOpLogEntry(noOpId)).toBe(false);
+    // sourceId: absent, null or string (version skew), never a number.
+    expect(isOpLogEntry({ ...base, sourceId: undefined })).toBe(true);
+    expect(isOpLogEntry({ ...base, sourceId: null })).toBe(true);
+    expect(isOpLogEntry({ ...base, sourceId: "src_1" })).toBe(true);
+    expect(isOpLogEntry({ ...base, sourceId: 7 })).toBe(false);
+    // The other nullable fields require their key.
+    const { method: _dropMethod, ...noMethod } = base;
+    expect(isOpLogEntry(noMethod)).toBe(false);
+    // id is a safe integer; status is the ok/err vocabulary.
+    expect(isOpLogEntry({ ...base, id: 1.5 })).toBe(false);
+    expect(isOpLogEntry({ ...base, status: "err" })).toBe(true);
+    expect(isOpLogEntry({ ...base, status: "banana" })).toBe(false);
+  });
+
+  test("isAdminOperationProjection: expiresAt required-nullable, decision fields optional-not-null", () => {
+    const base = {
+      operationId: "op_1",
+      exclaveId: "ex_1",
+      kind: "sudo.exec",
+      status: "waiting_human",
+      requiresApproval: true,
+      summary: "sudo systemctl restart nginx",
+      createdAt: "2026-12-12T09:59:00.000Z",
+      updatedAt: "2026-12-12T09:59:00.000Z",
+      expiresAt: null as string | null,
+    };
+    expect(isAdminOperationProjection(base)).toBe(true);
+    expect(isAdminOperationProjection({ ...base, expiresAt: "2026-12-12T10:04:00.000Z" })).toBe(
+      true,
+    );
+    // expiresAt key required, null or string.
+    const { expiresAt: _drop, ...noExpiry } = base;
+    expect(isAdminOperationProjection(noExpiry)).toBe(false);
+    expect(isAdminOperationProjection({ ...base, expiresAt: 7 })).toBe(false);
+    // decisionActor/decisionNote/errorCode: absent or string, never null.
+    expect(isAdminOperationProjection({ ...base, decisionActor: undefined })).toBe(true);
+    expect(isAdminOperationProjection({ ...base, decisionActor: "Ops" })).toBe(true);
+    expect(isAdminOperationProjection({ ...base, decisionActor: null })).toBe(false);
+    expect(isAdminOperationProjection({ ...base, errorCode: null })).toBe(false);
+    // status vocabulary and the requiresApproval flag.
+    expect(isAdminOperationProjection({ ...base, status: "banana" })).toBe(false);
+    expect(isAdminOperationProjection({ ...base, requiresApproval: "yes" })).toBe(false);
+    // details is projected per kind and passed through unvalidated.
+    expect(
+      isAdminOperationProjection({ ...base, details: { argsCount: 3, argsPreview: ["a", 1] } }),
+    ).toBe(true);
+  });
+
+  test("isSecretRecord: modes nested, fields map, maskedFields array narrowing", () => {
+    const base = {
+      id: "sec_1",
+      key: "media_api_key",
+      type: "login",
+      note: "n",
+      updatedAt: "2026-11-28T09:00:00.000Z",
+      maskedFields: { password: "••••" },
+      modes: { plain: false, inject: true, browser: true },
+      allowedDomains: [] as string[],
+      allowedBins: ["curl"],
+    };
+    expect(isSecretRecord(base)).toBe(true);
+    // maskedFields: a plain object; the old check also accepted arrays —
+    // intentional narrowing (CR17-02), no producer ever sends one.
+    expect(isSecretRecord({ ...base, maskedFields: {} })).toBe(true);
+    expect(isSecretRecord({ ...base, maskedFields: [] })).toBe(false);
+    expect(isSecretRecord({ ...base, maskedFields: null })).toBe(false);
+    // modes: all three flags required, extra keys tolerated.
+    expect(isSecretRecord({ ...base, modes: { plain: true, inject: true } })).toBe(false);
+    expect(isSecretRecord({ ...base, modes: null })).toBe(false);
+    expect(
+      isSecretRecord({ ...base, modes: { plain: true, inject: true, browser: false, extra: 1 } }),
+    ).toBe(true);
+    // fields: absent or a string map; null, arrays and non-string values fail.
+    expect(isSecretRecord({ ...base, fields: undefined })).toBe(true);
+    expect(isSecretRecord({ ...base, fields: { a: "x" } })).toBe(true);
+    expect(isSecretRecord({ ...base, fields: null })).toBe(false);
+    expect(isSecretRecord({ ...base, fields: [] })).toBe(false);
+    expect(isSecretRecord({ ...base, fields: { a: 1 } })).toBe(false);
+    // Scope arrays are required and string-only.
+    expect(isSecretRecord({ ...base, allowedDomains: undefined })).toBe(false);
+    expect(isSecretRecord({ ...base, allowedBins: [1] })).toBe(false);
+    // Provenance: source/externalRef optional-nullable, the rest pass through.
+    expect(isSecretRecord({ ...base, source: null })).toBe(true);
+    expect(isSecretRecord({ ...base, source: 7 })).toBe(false);
+    expect(isSecretRecord({ ...base, origin: "external", freshness: { mode: "cache" } })).toBe(
+      true,
+    );
+    expect(isSecretRecord({ ...base, type: "banana" })).toBe(false);
+  });
+
+  test("isSourceSummary: defaultModes absent-ok/null-rejected, config array narrowing", () => {
+    const base = {
+      id: "src_1",
+      name: "home-vault",
+      kind: "vaultwarden",
+      enabled: true,
+      decryptable: true,
+      status: "ready",
+      freshness: { mode: "cache", syncedAt: null as string | null },
+      config: {},
+    };
+    expect(isSourceSummary(base)).toBe(true);
+    // defaultModes: absent on older gateways; null is rejected, not read as absent.
+    expect(isSourceSummary({ ...base, defaultModes: undefined })).toBe(true);
+    expect(isSourceSummary({ ...base, defaultModes: null })).toBe(false);
+    expect(
+      isSourceSummary({ ...base, defaultModes: { plain: false, inject: true, browser: true } }),
+    ).toBe(true);
+    expect(isSourceSummary({ ...base, defaultModes: { plain: false } })).toBe(false);
+    // freshness: required nested object with a known mode.
+    const { freshness: _drop, ...noFreshness } = base;
+    expect(isSourceSummary(noFreshness)).toBe(false);
+    expect(isSourceSummary({ ...base, freshness: null })).toBe(false);
+    expect(isSourceSummary({ ...base, freshness: { mode: "banana", syncedAt: null } })).toBe(false);
+    expect(isSourceSummary({ ...base, freshness: { mode: "op" } })).toBe(true);
+    expect(isSourceSummary({ ...base, freshness: { mode: "op", syncedAt: 7 } })).toBe(false);
+    // config: a plain object; arrays are an intentional narrowing (CR17-02).
+    expect(isSourceSummary({ ...base, config: [] })).toBe(false);
+    expect(isSourceSummary({ ...base, config: null })).toBe(false);
+    // lastError/credentialRef: absent, null or string.
+    expect(isSourceSummary({ ...base, lastError: undefined })).toBe(true);
+    expect(isSourceSummary({ ...base, lastError: null })).toBe(true);
+    expect(isSourceSummary({ ...base, lastError: 7 })).toBe(false);
+  });
+
+  test("isSourceKindDescriptor: nested config field vectors", () => {
+    const field = { name: "f", type: "string", label: "F", required: true };
+    const base = {
+      kind: "vaultwarden",
+      requiresBaseUrl: true,
+      config: { fields: [field], together: [] as string[][], atLeastOneOf: [] as string[] },
+    };
+    expect(isSourceKindDescriptor(base)).toBe(true);
+    // values: absent or a string array; null and non-string items fail.
+    expect(
+      isSourceKindDescriptor({
+        ...base,
+        config: { ...base.config, fields: [{ ...field, values: ["a", "b"] }] },
+      }),
+    ).toBe(true);
+    expect(
+      isSourceKindDescriptor({
+        ...base,
+        config: { ...base.config, fields: [{ ...field, values: null }] },
+      }),
+    ).toBe(false);
+    expect(
+      isSourceKindDescriptor({
+        ...base,
+        config: { ...base.config, fields: [{ ...field, values: [1] }] },
+      }),
+    ).toBe(false);
+    // together: an array of string arrays.
+    expect(
+      isSourceKindDescriptor({ ...base, config: { ...base.config, together: [["a", "b"]] } }),
+    ).toBe(true);
+    expect(isSourceKindDescriptor({ ...base, config: { ...base.config, together: ["a"] } })).toBe(
+      false,
+    );
+    expect(
+      isSourceKindDescriptor({ ...base, config: { ...base.config, together: [["a", 1]] } }),
+    ).toBe(false);
+    // The relation arrays are required.
+    const { atLeastOneOf: _drop, ...noAtLeastOneOf } = base.config;
+    expect(isSourceKindDescriptor({ ...base, config: noAtLeastOneOf })).toBe(false);
+    // config itself must be an object with the nested shape.
+    expect(isSourceKindDescriptor({ ...base, config: null })).toBe(false);
+    expect(isSourceKindDescriptor({ ...base, config: [] })).toBe(false);
+    // Extra descriptor keys (min/max/hint) pass through unvalidated.
+    expect(
+      isSourceKindDescriptor({
+        ...base,
+        config: { ...base.config, fields: [{ ...field, min: 1, hint: "h" }] },
+      }),
+    ).toBe(true);
+    expect(isSourceKindDescriptor({ ...base, requiresBaseUrl: "yes" })).toBe(false);
+  });
+
+  test("every guard rejects top-level non-objects and never mutates its input", () => {
+    const guards = [
+      isExclaveRecord,
+      isExclaveSession,
+      isOpLogEntry,
+      isAdminOperationProjection,
+      isSecretRecord,
+      isSourceSummary,
+      isSourceKindDescriptor,
+    ];
+    for (const guard of guards) {
+      expect(guard(null)).toBe(false);
+      expect(guard([])).toBe(false);
+      expect(guard("row")).toBe(false);
+      expect(guard(7)).toBe(false);
+    }
+    // The guards answer true/false only; the caller's object is never replaced.
+    const row = {
+      id: "sec_1",
+      key: "k",
+      type: "login",
+      note: "n",
+      updatedAt: "u",
+      maskedFields: { password: "x" },
+      modes: { plain: false, inject: true, browser: true },
+      allowedDomains: [],
+      allowedBins: [],
+      extra: { nested: [1, 2] },
+    };
+    const snapshot = JSON.stringify(row);
+    expect(isSecretRecord(row)).toBe(true);
+    expect(JSON.stringify(row)).toBe(snapshot);
   });
 });

@@ -207,6 +207,7 @@ describe("operation vocabulary", () => {
       "secret.plain",
       "secret.inject",
       "secret.browser",
+      "browser.takeover",
     ]);
   });
 

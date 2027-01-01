@@ -123,6 +123,9 @@ class MockApi extends Api {
   async browserProfileDelete(): Promise<never> {
     throw new Error("muzzle: not wired");
   }
+  async browserRequestTakeover(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
 
   // The secrets-only tools never call the sudo gate; the stubs exist so
   // MockApi stays a valid `Api`.

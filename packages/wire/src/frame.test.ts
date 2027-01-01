@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { codeOf, entryOf } from "../test/test-helpers";
 import {
   decodeFrame,
   encodeHeader,
@@ -11,7 +12,6 @@ import {
   WireFrameReader,
   type WireMessage,
 } from "./index";
-import { codeOf, entryOf } from "./test-helpers";
 
 const hello: WireMessage = {
   type: MESSAGE_TYPE.HELLO,

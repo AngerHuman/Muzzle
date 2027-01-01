@@ -47,6 +47,27 @@ export type Callback = ((value: unknown, state: CallbackState) => unknown) & {
 interface FieldEntry {
   callbacks: Callback[];
   typeRef?: () => Constructor;
+  schema?: FieldSchemaHint;
+}
+
+/**
+ * The JSON-Schema-relevant fragment one validation decorator records about a
+ * field (CR16-12): the emitter derives `type`/`enum`/`minimum`/`maximum`/
+ * `items`/optionality from these hints, so the advertised schema cannot
+ * drift from the validation boundary. Decorators that do not advertise a
+ * JSON-Schema keyword (Matches, MaxLength, Custom, ...) record nothing.
+ */
+export interface FieldSchemaHint {
+  type?: "string" | "integer" | "number" | "boolean" | "object" | "array";
+  enum?: readonly unknown[];
+  minimum?: number;
+  maximum?: number;
+  /** `@IsOptional()` — the field is not in the emitted `required` list. */
+  optional?: boolean;
+  /** `@IsNullable()` — the emitted schema admits null (type union with "null"; enum widened with the null value). */
+  nullable?: boolean;
+  /** `@IsArrayOf` item shape: a primitive type name or a nested DTO class. */
+  items?: { type?: "string" | "number" | "boolean"; nested?: () => Constructor };
 }
 
 type Store = Map<PropertyKey, FieldEntry>;
@@ -84,24 +105,66 @@ export function addCallback(ctx: ClassFieldDecoratorContext, callback: Callback)
   updateField(ctx, (entry) => ({
     callbacks: [...(entry?.callbacks ?? []), callback],
     typeRef: entry?.typeRef,
+    schema: entry?.schema,
   }));
 }
 
 /** Records `@Type(() => Child)` for the field (paired with `@ValidateNested()`). */
 export function setTypeRef(ctx: ClassFieldDecoratorContext, getDto: () => Constructor): void {
-  updateField(ctx, (entry) => ({ callbacks: entry?.callbacks ?? [], typeRef: getDto }));
+  updateField(ctx, (entry) => ({
+    callbacks: entry?.callbacks ?? [],
+    typeRef: getDto,
+    schema: entry?.schema,
+  }));
+}
+
+/**
+ * Records one JSON-Schema hint fragment for the field (CR16-12), copy-on-write
+ * like the callback store: fragments merge, later decorators win per key.
+ */
+export function recordSchemaHint(ctx: ClassFieldDecoratorContext, hint: FieldSchemaHint): void {
+  updateField(ctx, (entry) => ({
+    callbacks: entry?.callbacks ?? [],
+    typeRef: entry?.typeRef,
+    schema: { ...entry?.schema, ...hint },
+  }));
+}
+
+/**
+ * Reads one class's OWN metadata store for `symbol` (no prototype walk) —
+ * used by the JSON-Schema metadata collector (CR16-12).
+ */
+export function ownStore(cls: object, symbol: symbol): unknown {
+  return ownMetadata(cls)?.[symbol];
+}
+
+/**
+ * Copy-on-write update of a decorator context's metadata store for `symbol`.
+ * Reading `meta[symbol]` sees the inherited store (metadata objects
+ * prototype-inherit); the assignment creates an own copy — the same
+ * inheritance semantics the callback store uses.
+ */
+export function updateStore(
+  ctx: { metadata: object },
+  symbol: symbol,
+  update: (current: unknown) => unknown,
+): void {
+  const meta = ctx.metadata as MetadataObject;
+  meta[symbol] = update(meta[symbol]);
 }
 
 export interface FieldCallbacks {
   key: PropertyKey;
   callbacks: Callback[];
   typeRef?: () => Constructor;
+  schema?: FieldSchemaHint;
 }
 
 /**
  * All fields of a DTO class, base-class fields first. The derived metadata
  * copy already contains the base callbacks (same objects), so the prototype
- * walk is identity-based: a callback seen twice is never run twice.
+ * walk is identity-based: a callback seen twice is never run twice. Schema
+ * hints merge the same way, derived-class fragments winning per key.
  */
 export function collectFields(cls: object): FieldCallbacks[] {
   const chain: object[] = [];
@@ -116,16 +179,26 @@ export function collectFields(cls: object): FieldCallbacks[] {
     for (const [key, field] of store) {
       const existing = merged.get(key);
       if (!existing) {
-        merged.set(key, { key, callbacks: field.callbacks, typeRef: field.typeRef });
+        merged.set(key, {
+          key,
+          callbacks: field.callbacks,
+          typeRef: field.typeRef,
+          schema: field.schema,
+        });
         continue;
       }
       const missing = field.callbacks.filter((callback) => !existing.callbacks.includes(callback));
       const typeRef = existing.typeRef ?? field.typeRef;
-      if (missing.length > 0 || typeRef !== existing.typeRef) {
+      const schema =
+        existing.schema === undefined && field.schema === undefined
+          ? undefined
+          : { ...existing.schema, ...field.schema };
+      if (missing.length > 0 || typeRef !== existing.typeRef || schema !== existing.schema) {
         merged.set(key, {
           key,
           callbacks: [...existing.callbacks, ...missing],
           typeRef,
+          schema,
         });
       }
     }

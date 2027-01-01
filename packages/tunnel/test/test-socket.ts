@@ -17,7 +17,7 @@
  *   sides.
  */
 
-import type { SocketHooks } from "./types";
+import type { SocketHooks } from "../src/types";
 
 const DEFAULT_MAX_WINDOW_BYTES = 64 * 1024;
 

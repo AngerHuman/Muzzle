@@ -1,13 +1,3 @@
-import type { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
-import type { AdminOperationProjection, OpLogEntry } from "@muzzle/protocol/admin";
-import { ADMIN_EVENT_MAX_BYTES } from "@muzzle/protocol/admin";
-import { openDatabase } from "../../core/db";
-import { type AdminApprovalsSource, AdminBus, PENDING_APPROVALS_SNAPSHOT_CAP } from "./admin-bus";
-import type { AdminChannel } from "./ports";
-import { Presence } from "./presence";
-import { SlotRegistry } from "./slot-registry";
-
 /**
  * The admin snapshot's pending-approval queue (0.10.0 PR 2): the bus projects
  * the approvals source's bounded rows into `snapshot.pendingApprovals`, capped
@@ -16,24 +6,20 @@ import { SlotRegistry } from "./slot-registry";
  * legacy snapshot shape.
  */
 
-class FakeAdminChannel implements AdminChannel {
-  frames: Record<string, unknown>[] = [];
-  closed: { code: number; reason: string } | null = null;
-
-  send(payload: unknown): boolean {
-    this.frames.push(payload as Record<string, unknown>);
-    return true;
-  }
-
-  close(code: number, reason: string): void {
-    this.closed = { code, reason };
-  }
-
-  ping(): void {}
-}
+import type { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import type { AdminOperationProjection, OpLogEntry } from "@muzzle/protocol/admin";
+import { ADMIN_EVENT_MAX_BYTES } from "@muzzle/protocol/admin";
+import { createHubCore, FakeAdminChannel } from "../../../test/hub-test-support";
+import { type AdminApprovalsSource, AdminBus, PENDING_APPROVALS_SNAPSHOT_CAP } from "./admin-bus";
+import { Presence } from "./presence";
+import { SlotRegistry } from "./slot-registry";
 
 function makeBus(approvals?: AdminApprovalsSource): { bus: AdminBus; db: Database } {
-  const db = openDatabase(":memory:");
+  // Only the in-memory db is needed here: no Auth, and no Hub — a constructed
+  // Hub starts heartbeat intervals this suite never stops.
+  const core = createHubCore({ auth: false, hub: false });
+  const db = core.db;
   const presence = new Presence(db, new SlotRegistry());
   return { bus: new AdminBus(db, presence, approvals), db };
 }
@@ -228,6 +214,55 @@ describe("admin bus frame budget (T20)", () => {
       expect(channel.frames).toHaveLength(1);
     } finally {
       console.warn = original;
+      db.close();
+    }
+  });
+});
+
+describe("admin bus snapshot: activeTakeovers (HITP Phase 1 PR 4)", () => {
+  function makeBusWithTakeovers(count: () => number): { bus: AdminBus; db: Database } {
+    const core = createHubCore({ auth: false, hub: false });
+    const db = core.db;
+    const presence = new Presence(db, new SlotRegistry());
+    return { bus: new AdminBus(db, presence, undefined, count), db };
+  }
+
+  test("a wired bus carries the source's active takeover count", () => {
+    const { bus, db } = makeBusWithTakeovers(() => 3);
+    try {
+      const channel = new FakeAdminChannel();
+      bus.subscribe(channel);
+      const snapshot = channel.frames[0] as Record<string, unknown>;
+      expect(snapshot.type).toBe("snapshot");
+      expect(snapshot.activeTakeovers).toBe(3);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("an unwired bus keeps the legacy snapshot shape (no activeTakeovers key)", () => {
+    const { bus, db } = makeBus();
+    try {
+      const channel = new FakeAdminChannel();
+      bus.subscribe(channel);
+      const snapshot = channel.frames[0] as Record<string, unknown>;
+      expect("activeTakeovers" in snapshot).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("the count is read fresh on every snapshot (a resync re-reads the source)", () => {
+    let count = 1;
+    const { bus, db } = makeBusWithTakeovers(() => count);
+    try {
+      const channel = new FakeAdminChannel();
+      bus.subscribe(channel);
+      count = 2;
+      bus.request(channel, { type: "resync" });
+      const snapshots = channel.ofType("snapshot");
+      expect(snapshots[snapshots.length - 1]).toMatchObject({ activeTakeovers: 2 });
+    } finally {
       db.close();
     }
   });

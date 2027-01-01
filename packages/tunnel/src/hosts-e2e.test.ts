@@ -11,6 +11,21 @@
 import { describe, expect, test } from "bun:test";
 import { MESSAGE_TYPE } from "@muzzle/wire";
 import {
+  makeAttest,
+  makeCertNext,
+  makeEnroll,
+  makeEnrollResult,
+  makeErrorMessage,
+  makeEvent,
+  makeHello,
+  makeOp,
+  makeOpResult,
+  makeReady,
+  makeRenew,
+  makeWelcome,
+} from "../test/frames";
+import { MemorySocketPair } from "../test/test-socket";
+import {
   createExclaveSession,
   type ExclaveDialer,
   type ExclaveSession,
@@ -28,22 +43,17 @@ import {
   type HubServer,
   type HubServerOptions,
 } from "./hub";
-import { MemorySocketPair } from "./test-socket";
 import type {
-  Attest,
   CertNext,
   Drain,
   DrainAck,
-  Enroll,
   EnrollResult,
   ErrorMessage,
   Event,
   EventAck,
-  Hello,
   Op,
   OpResult,
   Ready,
-  Renew,
   SocketHooks,
   Tunnel,
   TunnelCloseInfo,
@@ -68,117 +78,8 @@ async function waitFor(label: string, predicate: () => boolean, timeoutMs = 2000
 }
 
 // ---------------------------------------------------------------------------
-// Valid wire messages (every required field)
+// Wire messages come from the shared factories in ../test/frames
 // ---------------------------------------------------------------------------
-
-function makeHello(): Hello {
-  return {
-    type: MESSAGE_TYPE.HELLO,
-    tenant: "tenant-1",
-    agentId: "agent-1",
-    instanceId: "instance-1",
-    bootId: "boot-1",
-    nonce: "nonce-1",
-    resume: null,
-    capabilities: [],
-    clientTime: "2026-01-01T00:00:00Z",
-  };
-}
-
-function makeWelcome(): Welcome {
-  return {
-    type: MESSAGE_TYPE.WELCOME,
-    sessionId: "session-1",
-    serverNonce: "server-nonce",
-    heartbeatMs: 15_000,
-    ackEvery: 1,
-    trustEpoch: 0,
-    resume: false,
-    limits: {
-      maxBody: 4096,
-      maxInflight: 2,
-      opsPerWindow: 100,
-      windowMs: 1000,
-      sendWindowBytes: 0,
-      eventWindow: 0,
-    },
-    capabilities: [],
-    serverTime: "2026-01-01T00:00:00Z",
-  };
-}
-
-function makeAttest(): Attest {
-  return { type: MESSAGE_TYPE.ATTEST, pins: [], posture: {}, binaryVersion: "1.0.0" };
-}
-
-function makeReady(): Ready {
-  return {
-    type: MESSAGE_TYPE.READY,
-    capabilities: [],
-    sudoEnabled: false,
-    expiresAt: "2026-01-01T01:00:00Z",
-  };
-}
-
-function makeEnroll(): Enroll {
-  return {
-    type: MESSAGE_TYPE.ENROLL,
-    token: "token-1",
-    certPem: "cert-pem",
-    instanceId: "instance-1",
-    hostname: "host-1",
-  };
-}
-
-function makeEnrollResult(): EnrollResult {
-  return {
-    type: MESSAGE_TYPE.ENROLL_RESULT,
-    agentId: "agent-1",
-    tenantId: "tenant-1",
-    pins: [],
-    epoch: 0,
-  };
-}
-
-function makeOp(opId: number): Op {
-  return {
-    type: MESSAGE_TYPE.OP,
-    opId,
-    method: "test.method",
-    params: { i: opId },
-    deadlineMs: 5000,
-  };
-}
-
-function makeOpResult(opId: number): OpResult {
-  return { type: MESSAGE_TYPE.RESULT, opId, result: null, durationMs: 0 };
-}
-
-function makeErrorMessage(): ErrorMessage {
-  return {
-    type: MESSAGE_TYPE.ERROR,
-    opId: null,
-    code: "test_error",
-    message: "boom",
-    retryable: false,
-  };
-}
-
-function makeEvent(eventId: number): Event {
-  return { type: MESSAGE_TYPE.EVENT, eventId, kind: "test.event", payload: null };
-}
-
-function makeRenew(): Renew {
-  return { type: MESSAGE_TYPE.RENEW, newCertPem: "pem", nonce: "nonce" };
-}
-
-function makeCertNext(): CertNext {
-  return {
-    type: MESSAGE_TYPE.CERT_NEXT,
-    notAfter: "2026-02-01T00:00:00Z",
-    overlapUntil: "2026-01-15T00:00:00Z",
-  };
-}
 
 // ---------------------------------------------------------------------------
 // Transport bridge: one in-memory pair per dial, accepted by the hub listener

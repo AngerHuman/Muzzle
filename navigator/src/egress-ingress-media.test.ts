@@ -1032,6 +1032,102 @@ describe("media path: Range (RFC 9110) single-range support", () => {
 // ---------------------------------------------------------------------------
 
 describe("media path: media-only retention window after close", () => {
+  test("suspendForMediaRetention tears down established pending/active/media streams", async () => {
+    const localStore = new ArtifactStore({ log: () => {} });
+    const local = makeIngress({ artifacts: localStore, openTimeoutMs: 500 });
+    const localPort = await local.start();
+    local.registerSession(sessionConfig({ sessionId: "bs_media-teardown" }));
+    // Large artifact: the in-flight download cannot finish while the client
+    // never reads the body.
+    const artifactId = localStore.put({
+      sessionId: "bs_media-teardown",
+      exclaveId: EXCLAVE_ID,
+      hubBootId: HUB_BOOT_ID,
+      mimeType: "video/webm",
+      data: Buffer.alloc(8 * 1024 * 1024, 0x5a),
+    }).artifactId;
+
+    // READY pool: three parked sockets — one stays parked, one is claimed
+    // pending and one active below.
+    const parkA = await dial(localPort);
+    const readerA = new SockReader(parkA);
+    parkA.write(readyRequest("bs_media-teardown"));
+    expect(
+      (await readerA.readUntil("\r\n\r\n")).toString("latin1").startsWith("HTTP/1.1 101"),
+    ).toBe(true);
+    const parkB = await dial(localPort);
+    const readerB = new SockReader(parkB);
+    parkB.write(readyRequest("bs_media-teardown"));
+    expect(
+      (await readerB.readUntil("\r\n\r\n")).toString("latin1").startsWith("HTTP/1.1 101"),
+    ).toBe(true);
+    const parkC = await dial(localPort);
+    const readerC = new SockReader(parkC);
+    parkC.write(readyRequest("bs_media-teardown"));
+    expect(
+      (await readerC.readUntil("\r\n\r\n")).toString("latin1").startsWith("HTTP/1.1 101"),
+    ).toBe(true);
+    expect(local.readyCount("bs_media-teardown")).toBe(3);
+
+    // Pending CONNECT: claim parkA and never answer the CONNECT — the
+    // negotiation stays in flight (tracked in pendingStreams).
+    const pendingOutcome = local.openStream("bs_media-teardown", "example.com", 443).then(
+      () => "resolved" as const,
+      (err: unknown) => err as Error,
+    );
+    await readerA.readUntil("\r\n\r\n"); // the CONNECT request heading out
+    expect(local.pendingCount("bs_media-teardown")).toBe(1);
+
+    // Active stream: claim parkB and answer 200 — the negotiation settles
+    // into activeStreams.
+    const activePromise = local.openStream("bs_media-teardown", "example.com", 443);
+    await readerB.readUntil("\r\n\r\n");
+    parkB.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    const activeStream = await activePromise;
+    expect(local.activeCount("bs_media-teardown")).toBe(1);
+
+    // In-flight media download: read the response head only, never the body
+    // (tracked in activeMediaStreams until the socket dies).
+    const mediaSock = await dial(localPort);
+    const mediaReader = new SockReader(mediaSock);
+    mediaSock.write(mediaRequest({ artifactId, sessionId: "bs_media-teardown" }));
+    const mediaHead = (await mediaReader.readUntil("\r\n\r\n")).toString("latin1");
+    expect(mediaHead.startsWith("HTTP/1.1 200")).toBe(true);
+    expect(local.activeMediaCount("bs_media-teardown")).toBe(1);
+
+    // Suspend: the whole kill set (READY pool + pending + active + media)
+    // goes down synchronously; the session stays registered media-only.
+    const closedA = waitClose(parkA);
+    const closedB = waitClose(activeStream);
+    const closedC = waitClose(parkC);
+    const closedMedia = waitClose(mediaSock);
+    expect(local.suspendForMediaRetention("bs_media-teardown", 60_000)).toBe(true);
+    await closedA;
+    await closedB;
+    await closedC;
+    await closedMedia;
+    expect(local.readyCount("bs_media-teardown")).toBe(0);
+    expect(local.pendingCount("bs_media-teardown")).toBe(0);
+    expect(local.activeCount("bs_media-teardown")).toBe(0);
+    expect(local.activeMediaCount("bs_media-teardown")).toBe(0);
+
+    // The pending openStream never yields a live stream: its socket died
+    // mid-negotiation and the retry loop finds no READY socket left.
+    expect(await pendingOutcome).toBeInstanceOf(Error);
+
+    // The session itself survives as media-only: a fresh media GET inside
+    // the window is still grant-authorized.
+    const during = await sendMediaTo(
+      localPort,
+      mediaRequest({ artifactId, sessionId: "bs_media-teardown" }),
+    );
+    expect(during.res.status).toBe(200);
+    during.sock.destroy();
+
+    await local.stop();
+    localStore.wipeAll();
+  });
+
   test("suspended session: media GET works, READY answers 410, openStream refuses; window end revokes", async () => {
     const localStore = new ArtifactStore({ log: () => {} });
     const local = makeIngress({ artifacts: localStore });

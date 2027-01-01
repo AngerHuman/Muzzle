@@ -28,7 +28,7 @@ import {
 
 /**
  * Navigator ProfileStore: the navigator-side persistent profile store for
- * "persistent browser sessions Phase 1".
+ * "persistent browser sessions".
  *
  * The store lives inside the navigator supervisor process (uid 1000, ambient
  * CAP_DAC_OVERRIDE in the production compose) on a dedicated persistent Docker
@@ -38,7 +38,7 @@ import {
  *   <rootDir>/<profileId>/            saved profile dir, mode 0700
  *   <rootDir>/<profileId>/profile/    the Firefox user-data dir
  *   <rootDir>/<profileId>/meta.json   { schemaVersion, browserVersion, fingerprint,
- *                                       locale?, timezone? (0.9.18 additive) }
+ *                                       locale?, timezone? }
  *   <rootDir>/.staging/               mode 0711 (traverse-only for non-owners)
  *   <rootDir>/.staging/<sessionId>/   active session's user-data dir
  *
@@ -55,20 +55,20 @@ import {
  * - a saved profile dir that is a symlink, or whose tree contains ANY unsafe
  *   entry (symlink, special file like FIFO/socket/device, or a hardlinked
  *   regular file), is refused with "profile_unrestorable" — a planted entry
- *   must never be followed or persisted by a later copy (round-5 finding 1);
+ *   must never be followed or persisted by a later copy;
  * - meta.json is opened ONCE with O_RDONLY|O_NOFOLLOW and read through the
  *   open descriptor after fstat (the captureRecording pattern in sessions.ts):
  *   the checked inode is the read inode, no stat-then-read TOCTOU;
  * - a staging tree containing an unsafe entry (symlink, special file,
- *   hardlink) at commit time is wiped, never saved (round-5 finding 1);
+ *   hardlink) at commit time is wiped, never saved;
  * - the profile swap is rename-based on one filesystem (atomic), with
  *   best-effort rollback on mid-swap failure;
- * - 0.10.9 (T31) per-profile and store-wide BYTE + INODE quotas are enforced
- *   at commit time: a session whose staged tree would exceed its quota fails
- *   CLOSED with "profile_storage_quota_exceeded" — never silently truncated —
- *   and the previous committed profile stays intact (the check runs before
- *   any rename). The code is distinct from the Hub-side
- *   "profile_quota_exceeded" (the per-exclave profile COUNT cap);
+ * - per-profile and store-wide BYTE + INODE quotas are enforced at commit
+ *   time: a session whose staged tree would exceed its quota fails CLOSED
+ *   with "profile_storage_quota_exceeded" — never silently truncated — and
+ *   the previous committed profile stays intact (the check runs before any
+ *   rename). The code is distinct from the Hub-side "profile_quota_exceeded"
+ *   (the per-exclave profile COUNT cap);
  * - usage accounting walks are bounded and ASYNC: they yield to the event
  *   loop every WALK_YIELD_EVERY entries and carry hard depth/entry caps — a
  *   tree that cannot be fully accounted fails closed instead of being
@@ -106,7 +106,7 @@ export type ProfileStoreErrorCode =
   | "profile_storage_quota_exceeded";
 
 /**
- * 0.10.9 (T31) store quotas. All values are hard caps; 0 DISABLES the
+ * Store quotas. All values are hard caps; 0 DISABLES the
  * respective cap (operator opt-out, documented in docs/design/navigator.md).
  * Defaults are sized against a Firefox user-data dir with the transient
  * caches stripped at commit (typically tens of MB): 512 MiB / 65k entries
@@ -192,12 +192,12 @@ export interface PreparedProfile {
   fingerprint: Record<string, unknown>;
   status: BrowserProfileStatus;
   /**
-   * 0.9.18 egress identity: the profile's FROZEN locale/timezone from
-   * meta.json. Present on "restored" when the profile was created/committed
-   * with resolved values; absent on "created" (nothing stored yet) and on
-   * profiles saved before 0.9.18 or during an exclave fallback (they adopt
-   * the live values on the next open and freeze them at that commit). On
-   * restore these values win over the incoming per-open ones.
+   * Egress identity: the profile's FROZEN locale/timezone from meta.json.
+   * Present on "restored" when the profile was created/committed with
+   * resolved values; absent on "created" (nothing stored yet) and on profiles
+   * saved before these fields existed or during an exclave fallback (they
+   * adopt the live values on the next open and freeze them at that commit).
+   * On restore these values win over the incoming per-open ones.
    */
   locale?: string;
   timezone?: string;
@@ -211,13 +211,11 @@ export interface PreparedProfile {
  * wrapper root does not re-export generateFingerprint, so it is resolved
  * through camoucat's own module path: createRequire(import.meta.resolve(
  * "camoucat")) walks the standard Node resolution chain from inside the
- * camoucat package to its sibling camoucore package — this works both with
- * bun's isolated linker (sibling inside the .bun store) and with hoisted
- * layouts, and declares NO new dependency (no package.json/lockfile change).
+ * camoucat package to its sibling camoucore package — works with bun's
+ * isolated linker and hoisted layouts, and declares NO new dependency.
  * Loaded lazily on first use: importing "camoucat" (sessions.ts does this at
- * module load, before any open) is what points fpgen at the configured model
- * dir (CAMOUCAT_FPGEN_DATA) via camoucore's launcher paths module, and unit
- * tests inject a fake generator instead of loading the real one.
+ * module load) is what points fpgen at the configured model dir
+ * (CAMOUCAT_FPGEN_DATA); unit tests inject a fake generator instead.
  */
 let defaultGenerator: (() => Record<string, unknown>) | null = null;
 
@@ -269,9 +267,9 @@ class ProfileMetaDto extends Validator {
   browserVersion: string;
 
   /**
-   * Round-5 finding 5: the fingerprint must be a NON-EMPTY object — an empty
-   * {} fingerprint is a corrupt saved profile (camoucore's fromFpgen would
-   * misapply it), refused as profile_unrestorable instead of restored.
+   * The fingerprint must be a NON-EMPTY object — an empty {} fingerprint is
+   * a corrupt saved profile (camoucore's fromFpgen would misapply it),
+   * refused as profile_unrestorable instead of restored.
    */
   @Custom((value: unknown) => {
     if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -285,8 +283,8 @@ class ProfileMetaDto extends Validator {
   fingerprint: Record<string, unknown>;
 
   /**
-   * 0.9.18 egress identity: the profile's FROZEN resolved locale/timezone,
-   * written additively at commit (no schemaVersion bump — unknown keys are
+   * Egress identity: the profile's FROZEN resolved locale/timezone, written
+   * additively at commit (no schemaVersion bump — unknown keys are
    * stripped by older readers, and old meta.json without these fields still
    * restores and adopts live values on its next open). Validated with the
    * shared @muzzle/protocol helpers; a malformed stored value fails the
@@ -378,27 +376,25 @@ export class ProfileStore {
    *  means "load the camoucore default lazily on first use". */
   private readonly generateFingerprintOpt: (() => Record<string, unknown>) | null;
   /**
-   * Round-4 finding 3: profile ids the Hub has REVOKED (secret/source/
-   * exclave cascade or explicit browser_profile_delete). The tombstone is
-   * recorded BEFORE the saved bytes are deleted (revokeProfile), so an
-   * in-flight close commit is refused in ANY interleaving: commit-then-
-   * delete lets the delete remove the committed bytes; delete-then-commit
-   * is refused here. prepare() and commit() both refuse a revoked id, so a
-   * late open cannot launch deleted bytes and a late close cannot
-   * resurrect them. Bounded: the Hub mints a fresh opaque id for every new
-   * profile (ids are never reused), so evicting the OLDEST tombstones
-   * cannot re-open a race for a live id — only recent in-flight opens and
-   * closes reference recent ids.
+   * Profile ids the Hub has REVOKED (secret/source/exclave cascade or
+   * explicit browser_profile_delete). The tombstone is recorded BEFORE the
+   * saved bytes are deleted (revokeProfile), so an in-flight close commit is
+   * refused in ANY interleaving: commit-then-delete lets the delete remove
+   * the committed bytes; delete-then-commit is refused here. prepare() and
+   * commit() both refuse a revoked id, so a late open cannot launch deleted
+   * bytes and a late close cannot resurrect them. Bounded: the Hub mints a
+   * fresh opaque id for every new profile (ids are never reused), so
+   * evicting the OLDEST tombstones cannot re-open a race for a live id.
    */
   private readonly revokedProfileIds = new Set<string>();
   /** Bound on the revocation tombstone set (see revokedProfileIds). */
   private static readonly MAX_REVOKED_PROFILE_IDS = 1024;
 
-  /** 0.10.9 (T31) resolved quotas (defaults merged in the constructor). */
+  /** Resolved quotas (defaults merged in the constructor). */
   private readonly quotas: ProfileStoreQuotas;
 
   /**
-   * 0.10.9 (T31) session ids whose staging dir is LIVE (prepared, not yet
+   * Session ids whose staging dir is LIVE (prepared, not yet
    * committed/discarded). The opportunistic TTL sweep never reclaims these —
    * age alone must never delete a live session's user-data dir. Tracking is
    * store-local (prepare adds, commit/discardStaging remove) so the sweep
@@ -407,7 +403,7 @@ export class ProfileStore {
   private readonly liveStagingSessions = new Set<string>();
 
   /**
-   * 0.10.9 (T31) commit serialization. The quota check + swap section of
+   * Commit serialization. The quota check + swap section of
    * commit() runs under this promise-chain mutex so two concurrent closes
    * cannot both pass the store-wide quota check against the same saved
    * bytes (each would walk the store before the other's swap lands).
@@ -415,7 +411,7 @@ export class ProfileStore {
   private commitQueue: Promise<void> = Promise.resolve();
 
   /**
-   * 0.10.9 (T31) true while a commit holds the mutex (quota walk + swap). A
+   * True while a commit holds the mutex (quota walk + swap). A
    * mid-swap store (old profile moved aside, .new-* not yet renamed in)
    * looks EXACTLY like an interrupted commit to recoverInterruptedCommits —
    * sweeps must not run recovery or touch commit temp entries in that
@@ -424,8 +420,8 @@ export class ProfileStore {
   private commitInFlight = false;
 
   /**
-   * Test seam (0.10.9 T31 disk-exhaustion test; same injectable-seam pattern
-   * as generateFingerprint): when set, the commit swap throws this error at
+   * Test seam (disk-exhaustion test; same injectable-seam pattern as
+   * generateFingerprint): when set, the commit swap throws this error at
    * the meta.json write — the realistic ENOSPC point, AFTER the staging tree
    * has been renamed into the temp dir, so the rollback path is exercised.
    * Cleared after one use. Tests assign it through a cast AFTER construction
@@ -440,7 +436,7 @@ export class ProfileStore {
     log?: (fields: Record<string, unknown>) => void;
     /** Test seam: replace the camoucore fpgen draw with a fake. */
     generateFingerprint?: () => Record<string, unknown>;
-    /** 0.10.9 (T31) quotas; absent fields take DEFAULT_PROFILE_STORE_QUOTAS. */
+    /** Quotas; absent fields take DEFAULT_PROFILE_STORE_QUOTAS. */
     quotas?: Partial<ProfileStoreQuotas>;
   }) {
     // Plain Error (not ProfileStoreError) for a misconfigured root: this is a
@@ -487,25 +483,32 @@ export class ProfileStore {
   }
 
   /**
-   * R09 diagnostics: emit the metadata-only profile.prepare_rejected structured
-   * log for a silent profile_unrestorable refusal branch. The reason is a fixed
-   * machine-readable code; field is an optional DTO field path (never values).
-   * Branches that already log their own explicit event (unsafe_entry_rejected,
-   * empty_data_dir_rejected, revoked_refused) do NOT call this — no double-log.
+   * Emit the metadata-only profile.prepare_rejected structured log (when
+   * profileId/sessionId context is provided — the crash-recovery path
+   * classifies candidates silently by design) and throw the matching
+   * profile_unrestorable refusal. The reason is a fixed machine-readable code
+   * carried into both the log and the error; field is an optional DTO field
+   * path (never values). Branches that log their own explicit event
+   * (unsafe_entry_rejected, empty_data_dir_rejected, revoked_refused) do NOT
+   * come through here — no double-log.
    */
-  private logPrepareRejected(
-    profileId: string,
-    sessionId: string,
+  private rejectPrepare(
+    profileId: string | undefined,
+    sessionId: string | undefined,
     reason: string,
+    message: string,
     field?: string,
-  ): void {
-    this.log({
-      event: "profile.prepare_rejected",
-      profileId,
-      sessionId,
-      reason,
-      ...(field !== undefined ? { field } : {}),
-    });
+  ): never {
+    if (profileId !== undefined && sessionId !== undefined) {
+      this.log({
+        event: "profile.prepare_rejected",
+        profileId,
+        sessionId,
+        reason,
+        ...(field !== undefined ? { field } : {}),
+      });
+    }
+    throw new ProfileStoreError(message, "profile_unrestorable", undefined, reason);
   }
 
   /**
@@ -524,20 +527,13 @@ export class ProfileStore {
   prepare(profileId: string, sessionId: string): PreparedProfile {
     assertProfileId(profileId);
     assertSessionId(sessionId);
-    // 0.10.9 (T31) opportunistic orphan sweep: staging dirs and commit temp
-    // entries older than the staging TTL that no live session owns are
-    // reclaimed here (and at commit) so crash leftovers cannot accumulate
-    // on the volume between the Hub-driven gc runs. Bounded: top-level
-    // readdir + one lstat per entry, never a deep walk. Live sessions
-    // (tracked in liveStagingSessions) and in-flight commit temp entries
-    // are never touched.
+    // Opportunistic orphan sweep (bounded: top-level readdir + one lstat
+    // per entry, never a deep walk; live sessions and in-flight commit temp
+    // entries are never touched).
     this.reclaimStaleStaging();
-    // Round-4 finding 3: a revoked profile id is never launched — an open
-    // that was in flight when the Hub revoked the profile (cascade/explicit
-    // delete) must not restore deleted bytes or fresh-create under a revoked
-    // id (a later commit would resurrect them). The Hub mints a fresh opaque
-    // id for every new profile, so refusing here never breaks the normal
-    // delete-then-new-profile flow.
+    // A revoked profile id is never launched: an open in flight when the
+    // Hub revoked the profile must not restore deleted bytes or fresh-create
+    // under a revoked id (a later commit would resurrect them).
     if (this.revokedProfileIds.has(profileId)) {
       this.log({ event: "profile.revoked_refused", profileId, sessionId, op: "prepare" });
       throw new ProfileStoreError("profile was revoked", "profile_unrestorable");
@@ -552,21 +548,14 @@ export class ProfileStore {
     try {
       profileStat = lstatOrNull(profileDir);
     } catch {
-      this.logPrepareRejected(profileId, sessionId, "profile_dir_unreadable");
-      throw new ProfileStoreError(
-        "profile dir unreadable",
-        "profile_unrestorable",
-        undefined,
-        "profile_dir_unreadable",
-      );
+      this.rejectPrepare(profileId, sessionId, "profile_dir_unreadable", "profile dir unreadable");
     }
 
     if (profileStat === null) {
       // No saved profile yet: fresh staging dir + a freshly drawn full fpgen
       // fingerprint (persisted at commit, reused on every restore). A
-      // generator failure (e.g. the fpgen model dir is not mounted) fails the
-      // open closed — never fall back to a partial/placeholder fingerprint,
-      // which camoucore would feed to fromFpgen and misapply.
+      // generator failure fails the open closed — never a partial/placeholder
+      // fingerprint, which camoucore would feed to fromFpgen and misapply.
       fs.mkdirSync(stagingDir, { recursive: true });
       let fingerprint: Record<string, unknown>;
       try {
@@ -609,12 +598,11 @@ export class ProfileStore {
     // restorable into this one (user-data format drift). An empty configured
     // browserVersion skips the check (local dev).
     if (this.browserVersion !== "" && meta.browserVersion !== this.browserVersion) {
-      this.logPrepareRejected(profileId, sessionId, "browser_version_mismatch");
-      throw new ProfileStoreError(
-        "profile browser version mismatch",
-        "profile_unrestorable",
-        undefined,
+      this.rejectPrepare(
+        profileId,
+        sessionId,
         "browser_version_mismatch",
+        "profile browser version mismatch",
       );
     }
 
@@ -623,23 +611,16 @@ export class ProfileStore {
     try {
       dataStat = lstatOrNull(userDataDir);
     } catch {
-      this.logPrepareRejected(profileId, sessionId, "data_dir_unreadable");
-      throw new ProfileStoreError(
-        "profile data dir unreadable",
-        "profile_unrestorable",
-        undefined,
+      this.rejectPrepare(
+        profileId,
+        sessionId,
         "data_dir_unreadable",
+        "profile data dir unreadable",
       );
     }
     if (dataStat === null) {
       // meta.json without its user-data dir is a corrupt saved profile.
-      this.logPrepareRejected(profileId, sessionId, "data_dir_missing");
-      throw new ProfileStoreError(
-        "profile data dir missing",
-        "profile_unrestorable",
-        undefined,
-        "data_dir_missing",
-      );
+      this.rejectPrepare(profileId, sessionId, "data_dir_missing", "profile data dir missing");
     }
     if (dataStat.isSymbolicLink() || !dataStat.isDirectory()) {
       // A symlinked (or non-directory) user-data dir is refused outright.
@@ -654,19 +635,18 @@ export class ProfileStore {
         "profile_unrestorable",
       );
     }
-    // Round-5 finding 5: an EMPTY profile/ user-data dir is a corrupt saved
+    // An EMPTY profile/ user-data dir is a corrupt saved
     // profile — a real Firefox profile always has content. Refuse to restore
     // instead of silently launching a fresh browser under a saved identity.
     let dataEntries: string[];
     try {
       dataEntries = fs.readdirSync(userDataDir);
     } catch {
-      this.logPrepareRejected(profileId, sessionId, "data_dir_unreadable");
-      throw new ProfileStoreError(
-        "profile data dir unreadable",
-        "profile_unrestorable",
-        undefined,
+      this.rejectPrepare(
+        profileId,
+        sessionId,
         "data_dir_unreadable",
+        "profile data dir unreadable",
       );
     }
     if (dataEntries.length === 0) {
@@ -674,7 +654,7 @@ export class ProfileStore {
       throw new ProfileStoreError("profile data dir is empty", "profile_unrestorable");
     }
 
-    // Tree-safety protection (round-5 finding 1): walk the saved tree with
+    // Tree-safety protection: walk the saved tree with
     // lstat; ANY symlink, special file (FIFO/socket/device) or hardlinked
     // regular file anywhere means a compromised browser uid planted an entry
     // a later copy would follow or persist — refuse to restore.
@@ -691,12 +671,11 @@ export class ProfileStore {
         });
         throw err;
       }
-      this.logPrepareRejected(profileId, sessionId, "data_dir_unreadable");
-      throw new ProfileStoreError(
-        "profile data dir unreadable",
-        "profile_unrestorable",
-        undefined,
+      this.rejectPrepare(
+        profileId,
+        sessionId,
         "data_dir_unreadable",
+        "profile data dir unreadable",
       );
     }
 
@@ -721,7 +700,7 @@ export class ProfileStore {
       stagingDir,
       fingerprint: meta.fingerprint,
       status: "restored",
-      // 0.9.18: the frozen egress identity rides back to the session so a
+      // The frozen egress identity rides back to the session so a
       // restore prefers it over the incoming per-open values.
       ...(meta.locale !== undefined ? { locale: meta.locale } : {}),
       ...(meta.timezone !== undefined ? { timezone: meta.timezone } : {}),
@@ -731,26 +710,19 @@ export class ProfileStore {
   /**
    * Save the session's staging tree as the new saved profile (atomic swap).
    *
-   * The staging tree is walked for symlinks first — a tainted tree is wiped
-   * and never saved. Transient caches/locks are stripped, then the tree is
-   * renamed into a temp dir next to .staging, meta.json is written, and the
-   * temp dir is renamed over <rootDir>/<profileId> (same filesystem, so each
-   * rename is atomic). A mid-swap failure rolls back best-effort: the previous
-   * saved profile is put back and the session's tree is returned to its
-   * staging dir.
+   * Transient caches/locks are stripped, the tree is walked for unsafe
+   * entries (a tainted tree is wiped, never saved), then renamed into a temp
+   * dir next to .staging, meta.json is written, and the temp dir is renamed
+   * over <rootDir>/<profileId> (same filesystem, so each rename is atomic).
+   * A mid-swap failure rolls back best-effort: the previous saved profile is
+   * put back and the session's tree is returned to its staging dir.
    *
-   * 0.10.9 (T31): ASYNC — before any rename, the staged tree and the rest of
-   * the store are accounted with a bounded, event-loop-yielding walk and
-   * checked against the configured byte/inode quotas (per-profile and
-   * store-wide). An over-quota commit fails CLOSED with
-   * "profile_storage_quota_exceeded" (distinct from the Hub-side
-   * "profile_quota_exceeded" count cap): the staging dir is left for the
-   * caller to discard and the previous committed profile is untouched —
-   * nothing is ever silently truncated. The check + swap run under a
-   * promise-chain mutex so two concurrent closes cannot both pass the
-   * store-wide check against the same saved bytes. ENOSPC/EDQUOT during the
-   * swap maps to a clean profile_io (reason "disk_exhausted") after the
-   * best-effort rollback, leaving the previous committed profile intact.
+   * ASYNC — before any rename, the staged tree and the rest of the store are
+   * accounted with a bounded, event-loop-yielding walk and checked against
+   * the configured quotas (see the module header for the fail-closed
+   * contract). The check + swap run under a promise-chain mutex so two
+   * concurrent closes cannot both pass the store-wide check against the same
+   * saved bytes.
    */
   async commit(
     profileId: string,
@@ -759,7 +731,7 @@ export class ProfileStore {
       browserVersion: string;
       fingerprint: Record<string, unknown>;
       /**
-       * 0.9.18 egress identity: the session's EFFECTIVE resolved
+       * Egress identity: the session's EFFECTIVE resolved
        * locale/timezone, frozen additively into meta.json. Absent (a
        * fallback open carried none) writes nothing — the profile is not
        * poisoned with the en-US/UTC defaults and adopts live values on its
@@ -774,8 +746,8 @@ export class ProfileStore {
     // Opportunistic orphan sweep (see prepare) — runs before the mutex so a
     // slow quota walk never delays reclamation.
     this.reclaimStaleStaging();
-    // Round-4 finding 3 (defense in depth behind teardownSession's own
-    // check): a revoked profile is never committed — the staging dir is
+    // Defense in depth behind teardownSession's own check: a revoked profile
+    // is never committed — the staging dir is
     // discarded by the caller and the close answers profileSaved:false, so
     // deleted bytes are never resurrected in any interleaving.
     if (this.revokedProfileIds.has(profileId)) {
@@ -793,18 +765,17 @@ export class ProfileStore {
       throw new ProfileStoreError("staging dir missing", "profile_io");
     }
 
-    // Strip transient caches/locks FIRST — they are deleted unconditionally
-    // and never persist into a saved profile, and some of them are symlinks
-    // BY DESIGN (Firefox creates .parentlock as a symlink on Linux), so
-    // walking before stripping would refuse every real Firefox profile at
-    // commit. rmSync never follows symlinks (a planted link is unlinked
-    // itself), so stripping is safe; the walk below then covers exactly the
-    // tree that gets persisted.
+    // Strip transient caches/locks FIRST — they never persist into a saved
+    // profile, and some are symlinks BY DESIGN (Firefox creates .parentlock
+    // as a symlink on Linux), so walking before stripping would refuse every
+    // real Firefox profile. rmSync never follows symlinks (a planted link is
+    // unlinked itself), so stripping is safe; the walk below then covers
+    // exactly the tree that gets persisted.
     for (const name of TRANSIENT_ENTRY_NAMES) {
       fs.rmSync(path.join(stagingDir, name), { recursive: true, force: true });
     }
 
-    // Tree-safety walk over what remains (round-5 finding 1): a tainted
+    // Tree-safety walk over what remains: a tainted
     // staging tree (symlink, special file, hardlink) is never saved — wipe
     // it (fail closed) and refuse.
     try {
@@ -828,19 +799,18 @@ export class ProfileStore {
       throw new ProfileStoreError("staging dir unreadable", "profile_io");
     }
 
-    // R09 fix: validate the meta.json payload against ProfileMetaDto BEFORE
-    // any atomic swap/promotion. An invalid meta must fail at SAVE time
-    // (the close answers profileSaved:false) rather than producing an
+    // Validate the meta.json payload against ProfileMetaDto BEFORE any
+    // atomic swap/promotion: an invalid meta must fail at SAVE time (the
+    // close answers profileSaved:false) rather than producing an
     // unrestorable profile on reopen. The payload is built exactly as it
-    // will be written to disk, then validated through the same DTO the
-    // restore path uses — a profile that would fail prepare() can never be
-    // committed. Fail-closed: the staging dir is left for the caller to
-    // discard; no temp dirs are created yet.
+    // will be written to disk and validated through the same DTO the restore
+    // path uses — a profile that would fail prepare() can never be
+    // committed. Fail-closed: no temp dirs are created yet.
     const metaPayload = {
       schemaVersion: PROFILE_SCHEMA_VERSION,
       browserVersion: meta.browserVersion,
       fingerprint: meta.fingerprint,
-      // 0.9.18: additive frozen egress identity (absent -> not written).
+      // Additive frozen egress identity (absent -> not written).
       ...(meta.locale !== undefined ? { locale: meta.locale } : {}),
       ...(meta.timezone !== undefined ? { timezone: meta.timezone } : {}),
     };
@@ -864,7 +834,7 @@ export class ProfileStore {
 
     const metaJson = JSON.stringify(metaPayload, null, 2);
 
-    // 0.10.9 (T31): quota check + swap under the commit mutex (see the
+    // Quota check + swap under the commit mutex (see the
     // commitQueue/commitInFlight fields). The check runs BEFORE any rename,
     // so an over-quota or unaccountable tree fails closed with the previous
     // committed profile fully intact.
@@ -894,7 +864,7 @@ export class ProfileStore {
           this.failNextCommitSwapWith = null;
           throw seam;
         }
-        // 0.10.10 T9b: explicit mode — the meta write must not depend on the
+        // Explicit mode — the meta write must not depend on the
         // process umask (mechanical invariant gate). Profile metadata is
         // owner-only like the profile directory itself (0700 below).
         fs.writeFileSync(path.join(newDir, "meta.json"), metaJson, { mode: 0o600 });
@@ -934,10 +904,9 @@ export class ProfileStore {
         } catch {
           // best-effort
         }
-        // 0.10.9 (T31) disk exhaustion fail-closed: ENOSPC/EDQUOT during the
-        // swap is a clean, coded io failure (reason "disk_exhausted") — the
-        // rollback above has put the previous committed profile back, so the
-        // close answers profileSaved:false with the old bytes intact.
+        // Disk exhaustion fail-closed: ENOSPC/EDQUOT during the swap is a
+        // clean, coded io failure (reason "disk_exhausted") after the
+        // rollback above restored the previous committed profile.
         const errno = (err as NodeJS.ErrnoException | null)?.code;
         if (errno === "ENOSPC" || errno === "EDQUOT") {
           this.log({ event: "profile.commit_disk_exhausted", profileId, sessionId });
@@ -966,8 +935,23 @@ export class ProfileStore {
   }
 
   /**
-   * 0.10.9 (T31) quota gate for one commit, run under the commit mutex
-   * BEFORE any rename. Accounted usage:
+   * Log profile.quota_exceeded (metadata only) and throw the matching
+   * profile_storage_quota_exceeded refusal — the repeated quota-gate branch
+   * shape. The scope is a fixed machine-readable code carried into both the
+   * log and the error reason.
+   */
+  private rejectQuota(
+    profileId: string,
+    scope: "profile_bytes" | "profile_inodes" | "store_bytes" | "store_inodes",
+    message: string,
+  ): never {
+    this.log({ event: "profile.quota_exceeded", profileId, scope });
+    throw new ProfileStoreError(message, "profile_storage_quota_exceeded", undefined, scope);
+  }
+
+  /**
+   * Quota gate for one commit, run under the commit mutex BEFORE any rename.
+   * Accounted usage:
    *   - per-profile: the staged tree (post transient-strip, post safety
    *     walk — so no symlinks are followed) + the meta.json payload bytes;
    *   - store-wide: every OTHER saved profile dir (the target profile's old
@@ -976,11 +960,10 @@ export class ProfileStore {
    * other live sessions' in-flight trees are bounded by (session concurrency
    * x per-profile quota) and stale ones are reclaimed by the TTL sweep —
    * walking them mid-write would give inconsistent counts anyway.
-   * Fails closed: an over-quota tree throws ProfileStoreError with code
-   * "profile_storage_quota_exceeded" and a fixed machine-readable reason;
-   * a tree that cannot be fully accounted (walk caps hit) also fails closed
-   * rather than being waved through; a raw fs error mid-walk maps to
-   * profile_io. Never truncates, never partially commits.
+   * Fails closed (see the module header): an over-quota or unaccountable
+   * tree throws profile_storage_quota_exceeded with a fixed reason; a raw fs
+   * error mid-walk maps to profile_io. Never truncates, never partially
+   * commits.
    */
   private async assertWithinQuotas(
     profileId: string,
@@ -1016,57 +999,32 @@ export class ProfileStore {
     const bytes = staged.bytes + metaBytes;
     const inodes = staged.inodes;
     if (q.profileBytes > 0 && bytes > q.profileBytes) {
-      this.log({ event: "profile.quota_exceeded", profileId, scope: "profile_bytes" });
-      throw new ProfileStoreError(
-        "profile exceeds its byte quota",
-        "profile_storage_quota_exceeded",
-        undefined,
-        "profile_bytes",
-      );
+      this.rejectQuota(profileId, "profile_bytes", "profile exceeds its byte quota");
     }
     if (q.profileInodes > 0 && inodes > q.profileInodes) {
-      this.log({ event: "profile.quota_exceeded", profileId, scope: "profile_inodes" });
-      throw new ProfileStoreError(
-        "profile exceeds its inode quota",
-        "profile_storage_quota_exceeded",
-        undefined,
-        "profile_inodes",
-      );
+      this.rejectQuota(profileId, "profile_inodes", "profile exceeds its inode quota");
     }
     const storeBytes = others.bytes + bytes;
     const storeInodes = others.inodes + inodes;
     if (q.storeBytes > 0 && storeBytes > q.storeBytes) {
-      this.log({ event: "profile.quota_exceeded", profileId, scope: "store_bytes" });
-      throw new ProfileStoreError(
-        "profile store exceeds its byte quota",
-        "profile_storage_quota_exceeded",
-        undefined,
-        "store_bytes",
-      );
+      this.rejectQuota(profileId, "store_bytes", "profile store exceeds its byte quota");
     }
     if (q.storeInodes > 0 && storeInodes > q.storeInodes) {
-      this.log({ event: "profile.quota_exceeded", profileId, scope: "store_inodes" });
-      throw new ProfileStoreError(
-        "profile store exceeds its inode quota",
-        "profile_storage_quota_exceeded",
-        undefined,
-        "store_inodes",
-      );
+      this.rejectQuota(profileId, "store_inodes", "profile store exceeds its inode quota");
     }
   }
 
   /**
-   * 0.10.9 (T31) bounded, async usage walk of one tree. Iterative (explicit
-   * stack — no recursion depth risk), lstat-only (symlinks are seen as
-   * links, never followed; the commit safety walk has already refused them
-   * on the staging path), yields to the event loop every WALK_YIELD_EVERY
-   * entries so a huge tree cannot block the control API, and carries hard
-   * caps: exceeding WALK_MAX_DEPTH or WALK_MAX_ENTRIES throws
-   * ProfileStoreError("profile_storage_quota_exceeded", reason
-   * "usage_walk_capped") — a tree too big to account is refused, never
-   * silently under-counted. Bytes count regular-file st.size only (directory
-   * st.size is filesystem-specific); inodes count every entry (file, dir,
-   * link). Raw fs errors propagate to the caller.
+   * Bounded, async usage walk of one tree. Iterative (explicit stack — no
+   * recursion depth risk), lstat-only (symlinks are seen as links, never
+   * followed), yields to the event loop every WALK_YIELD_EVERY entries so a
+   * huge tree cannot block the control API, and carries hard caps: exceeding
+   * WALK_MAX_DEPTH or WALK_MAX_ENTRIES throws ProfileStoreError
+   * ("profile_storage_quota_exceeded", reason "usage_walk_capped") — a tree
+   * too big to account is refused, never silently under-counted. Bytes count
+   * regular-file st.size only (directory st.size is filesystem-specific);
+   * inodes count every entry (file, dir, link). Raw fs errors propagate to
+   * the caller.
    */
   private async walkUsage(root: string): Promise<{ bytes: number; inodes: number }> {
     let bytes = 0;
@@ -1115,7 +1073,22 @@ export class ProfileStore {
   private static readonly WALK_YIELD_EVERY = 512;
 
   /**
-   * 0.10.9 (T31) store-wide usage of every saved profile EXCEPT the target
+   * Root enumeration shared by the three root scans (usage accounting, gc,
+   * listProfileIds): null when the rootDir cannot be read — each caller maps
+   * that to its own best-effort empty answer. The per-scan classification
+   * (usage aggregation vs GC keep/active rules vs ID filtering) stays at the
+   * call sites.
+   */
+  private readRootEntries(): fs.Dirent[] | null {
+    try {
+      return fs.readdirSync(this.rootDir, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Store-wide usage of every saved profile EXCEPT the target
    * (its old tree is freed by the swap). Root entries are classified by
    * name (domain logic, not input validation); symlinked or non-directory
    * entries contribute nothing (prepare() refuses them anyway) and are
@@ -1126,12 +1099,8 @@ export class ProfileStore {
   ): Promise<{ bytes: number; inodes: number }> {
     let bytes = 0;
     let inodes = 0;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(this.rootDir, { withFileTypes: true });
-    } catch {
-      return { bytes, inodes };
-    }
+    const entries = this.readRootEntries();
+    if (entries === null) return { bytes, inodes };
     for (const entry of entries) {
       const name = entry.name;
       if (name === ".staging" || name === exceptProfileId) continue;
@@ -1152,16 +1121,11 @@ export class ProfileStore {
   }
 
   /**
-   * 0.10.9 (T31) opportunistic reclamation of orphaned staging entries:
-   * staging dirs and commit temp entries older than the configured TTL
-   * that no live session owns. Called at the top of prepare() and commit()
-   * (cheap: top-level readdir + one lstat per entry) so crash leftovers
-   * cannot accumulate between Hub-driven gc runs, and callable directly
-   * (tests, future periodic sweeps). Never throws. Live sessions
-   * (liveStagingSessions) are never reclaimed — age alone must never delete
-   * a live user-data dir — and while a commit swap is in flight the sweep
-   * skips commit temp entries and recovery entirely (a mid-swap store looks
-   * exactly like an interrupted commit).
+   * Opportunistic reclamation of orphaned staging entries older than the
+   * configured TTL that no live session owns. Called at the top of
+   * prepare() and commit() (cheap: top-level readdir + one lstat per entry)
+   * so crash leftovers cannot accumulate between Hub-driven gc runs. Never
+   * throws; live sessions are never reclaimed (see sweepStaging).
    */
   reclaimStaleStaging(): void {
     const ttlMs = this.quotas.stagingTtlMs;
@@ -1185,35 +1149,27 @@ export class ProfileStore {
 
   /**
    * Best-effort removal of entries inside <rootDir>/.staging (the dir itself
-   * is kept). Used at navigator startup (crash leftovers) and by gc. Entries
-   * whose name is in exceptSessionIds are SKIPPED — those are live (or
-   * in-flight) sessions whose user-data dir must not be deleted out from
-   * under them. Never throws on IO failure. The caller's list is
-   * authoritative (session-service registers an open in inFlightOpens BEFORE
-   * prepare, so every prepared session is covered); the store's own
-   * liveStagingSessions set additionally protects the TTL sweep
-   * (reclaimStaleStaging) but does not widen this method's contract.
-   *
-   * Round-4 finding 2: commit temp entries (.new-* / .old-*) are recovered
-   * BEFORE anything is wiped — a crash between the commit renames leaves the
-   * ONLY saved bytes in those temp dirs, which a plain wipe would delete
-   * (silent data loss: the next prepare would fresh-create the profile).
-   *
-   * 0.10.9 (T31): delegates to sweepStaging with no age filter (remove
-   * regardless of age).
+   * is kept), regardless of age. Used at navigator startup (crash leftovers)
+   * and by gc. Entries whose name is in exceptSessionIds are SKIPPED — those
+   * are live (or in-flight) sessions whose user-data dir must not be deleted
+   * out from under them; the caller's list is authoritative (session-service
+   * registers an open in inFlightOpens BEFORE prepare). Never throws on IO
+   * failure. Interrupted-commit temp entries are recovered BEFORE anything
+   * is wiped (see recoverInterruptedCommits) — a plain wipe would delete the
+   * only saved bytes left by a crash between the commit renames.
    */
   wipeStaging(exceptSessionIds: readonly string[] = []): void {
     this.sweepStaging(new Set(exceptSessionIds), null);
   }
 
   /**
-   * 0.10.9 (T31) the shared staging sweep behind wipeStaging (no age filter)
-   * and reclaimStaleStaging (TTL filter). Recovery of interrupted commits
-   * runs first (unless a commit swap is in flight — see commitInFlight);
-   * entries in `except` or kept by recovery are skipped; with maxAgeMs set,
-   * only entries whose mtime is older than the TTL are reclaimed (live
-   * sessions are excluded via `except`, never via age). Best-effort per
-   * entry; never throws.
+   * The shared staging sweep behind wipeStaging (no age filter) and
+   * reclaimStaleStaging (TTL filter). Recovery of interrupted commits runs
+   * first (unless a commit swap is in flight — see commitInFlight); entries
+   * in `except` or kept by recovery are skipped; with maxAgeMs set, only
+   * entries whose mtime is older than the TTL are reclaimed (live sessions
+   * are excluded via `except`, never via age). Best-effort per entry; never
+   * throws.
    */
   private sweepStaging(except: ReadonlySet<string>, maxAgeMs: number | null): void {
     let names: string[];
@@ -1222,12 +1178,10 @@ export class ProfileStore {
     } catch {
       return;
     }
-    // Crash recovery for interrupted commits runs first; it answers the
-    // entry names that must NOT be wiped (failed recoveries keep the only
-    // saved bytes rather than deleting them). While a commit swap is in
-    // flight the store LOOKS interrupted (old profile aside, .new-* not yet
-    // renamed in) — recovery and temp-entry removal are skipped entirely in
-    // that window so a sweep can never race the in-flight swap.
+    // Recovery answers the entry names that must NOT be wiped (failed
+    // recoveries keep the only saved bytes). While a commit swap is in
+    // flight the store LOOKS interrupted — recovery and temp-entry removal
+    // are skipped entirely so a sweep can never race the in-flight swap.
     const keep = this.commitInFlight ? new Set<string>() : this.recoverInterruptedCommits(names);
     const now = Date.now();
     for (const name of names) {
@@ -1255,32 +1209,29 @@ export class ProfileStore {
   }
 
   /**
-   * Round-4 finding 2: crash recovery for interrupted commits, run at the
-   * top of wipeStaging (navigator startup and gc both wipe staging, so both
-   * recover). commit() swaps the saved profile with two renames — the old
-   * profile aside to `.old-<id>-<hex>`, the new one into place from
-   * `.new-<id>-<hex>`; a crash between them leaves NO <rootDir>/<profileId>
-   * but valid temp dirs under .staging. Grouped per profile id:
+   * Crash recovery for interrupted commits, run at the top of the staging
+   * sweep. commit() swaps the saved profile with two renames (old profile
+   * aside to `.old-<id>-<hex>`, new one in from `.new-<id>-<hex>`); a crash
+   * between them leaves NO <rootDir>/<profileId> but valid temp dirs under
+   * .staging. Grouped per profile id:
    *
    * - <rootDir>/<profileId> EXISTS: the swap completed; the temp entries are
    *   stale leftovers — removed by the normal wipe.
    * - ABSENT: recover the best valid saved state — prefer a completed .new-*
-   *   candidate (fully built before the swap), then .old-*; a candidate
-   *   qualifies when it is a real directory (not a symlink), its meta.json
-   *   passes the existing read/validation path (readMeta), and it holds a
-   *   real profile/ dir. The chosen candidate is renamed into
-   *   <rootDir>/<profileId> (mode re-asserted 0700 like commit does) and
-   *   the other temp entries for that profile are cleaned up by the wipe.
+   *   candidate, then .old-*; a candidate qualifies when it is a real
+   *   directory (not a symlink), its meta.json passes readMeta, and it holds
+   *   a real profile/ dir. The chosen candidate is renamed into place (mode
+   *   re-asserted 0700 like commit does).
    * - NO candidate qualifies: fail EXPLICITLY — the best remaining candidate
    *   is still renamed into place so prepare() answers profile_unrestorable
-   *   instead of silently fresh-creating an empty profile. The only saved
-   *   bytes are never deleted without a recovery attempt: when even that
-   *   rename fails, the temp entries are KEPT (returned in the skip set).
+   *   instead of silently fresh-creating. The only saved bytes are never
+   *   deleted without a recovery attempt: when even that rename fails, the
+   *   temp entries are KEPT (returned in the skip set).
    *
-   * Revoked profile ids (finding 3) are never recovered — their temp entries
-   * are wiped with the rest, matching the revoke intent. Best-effort per
-   * entry: failures are logged (metadata only) and never throw. Returns the
-   * entry names the wipe must skip.
+   * Revoked profile ids are never recovered — their temp entries are wiped
+   * with the rest, matching the revoke intent. Best-effort per entry:
+   * failures are logged (metadata only) and never throw. Returns the entry
+   * names the wipe must skip.
    */
   private recoverInterruptedCommits(entryNames: readonly string[]): Set<string> {
     const keep = new Set<string>();
@@ -1412,12 +1363,8 @@ export class ProfileStore {
     const activeProfiles = new Set(activeProfileIds);
     this.wipeStaging(activeSessionIds);
     const removedProfiles: string[] = [];
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(this.rootDir, { withFileTypes: true });
-    } catch {
-      return { removedProfiles };
-    }
+    const entries = this.readRootEntries();
+    if (entries === null) return { removedProfiles };
     for (const entry of entries) {
       const name = entry.name;
       // ".staging" is excluded explicitly (defense in depth — the alnum-first
@@ -1459,7 +1406,7 @@ export class ProfileStore {
   }
 
   /**
-   * Round-4 finding 3: revoke one saved profile (Hub-driven cascade /
+   * Revoke one saved profile (Hub-driven cascade /
    * explicit delete). The tombstone is recorded BEFORE the bytes are
    * deleted, so an in-flight close commit is refused in any interleaving
    * (see revokedProfileIds). Best-effort like deleteProfile — never throws
@@ -1521,12 +1468,8 @@ export class ProfileStore {
    * determinism. Best-effort: an unreadable rootDir yields an empty list.
    */
   listProfileIds(): string[] {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(this.rootDir, { withFileTypes: true });
-    } catch {
-      return [];
-    }
+    const entries = this.readRootEntries();
+    if (entries === null) return [];
     const ids: string[] = [];
     for (const entry of entries) {
       const name = entry.name;
@@ -1550,14 +1493,9 @@ export class ProfileStore {
    * never restored. The file is opened ONCE with O_RDONLY|O_NOFOLLOW (a
    * symlinked meta.json fails the open with ELOOP) and read through the open
    * descriptor after fstat — the checked inode is the read inode, so the file
-   * cannot be swapped between check and read (the captureRecording pattern in
-   * sessions.ts). The read is bounded to st.size + 1 bytes.
-   *
-   * R09 diagnostics: when profileId/sessionId are provided (the prepare()
-   * path), every silent refusal branch emits profile.prepare_rejected with a
-   * fixed reason code and the DTO field path (never values). The crash-recovery
-   * path (isRecoverableCandidate) passes no context — it classifies candidates
-   * silently by design.
+   * cannot be swapped between check and read. The read is bounded to
+   * st.size + 1 bytes. Refusals go through rejectPrepare (the crash-recovery
+   * path passes no id context and classifies candidates silently).
    */
   private readMeta(profileDir: string, profileId?: string, sessionId?: string): ProfileMetaDto {
     const raw = this.readMetaFile(path.join(profileDir, "meta.json"), profileId, sessionId);
@@ -1565,28 +1503,17 @@ export class ProfileStore {
     try {
       parsedJson = JSON.parse(raw);
     } catch {
-      if (profileId !== undefined && sessionId !== undefined) {
-        this.logPrepareRejected(profileId, sessionId, "meta_corrupt_json");
-      }
-      throw new ProfileStoreError(
-        "profile meta corrupt",
-        "profile_unrestorable",
-        undefined,
-        "meta_corrupt_json",
-      );
+      this.rejectPrepare(profileId, sessionId, "meta_corrupt_json", "profile meta corrupt");
     }
     const parsed = ProfileMetaDto.validate(parsedJson);
     if (!parsed.ok) {
       // Metadata only: the first issue's field path, never the value.
-      const field = parsed.issues[0]?.path;
-      if (profileId !== undefined && sessionId !== undefined) {
-        this.logPrepareRejected(profileId, sessionId, "meta_invalid_shape", field);
-      }
-      throw new ProfileStoreError(
-        "profile meta corrupt",
-        "profile_unrestorable",
-        undefined,
+      this.rejectPrepare(
+        profileId,
+        sessionId,
         "meta_invalid_shape",
+        "profile meta corrupt",
+        parsed.issues[0]?.path,
       );
     }
     return parsed.value;
@@ -1598,28 +1525,12 @@ export class ProfileStore {
     try {
       fd = fs.openSync(metaPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
     } catch {
-      if (profileId !== undefined && sessionId !== undefined) {
-        this.logPrepareRejected(profileId, sessionId, "meta_unreadable_open");
-      }
-      throw new ProfileStoreError(
-        "profile meta unreadable",
-        "profile_unrestorable",
-        undefined,
-        "meta_unreadable_open",
-      );
+      this.rejectPrepare(profileId, sessionId, "meta_unreadable_open", "profile meta unreadable");
     }
     try {
       const st = fs.fstatSync(fd);
       if (!st.isFile() || st.size > MAX_META_BYTES) {
-        if (profileId !== undefined && sessionId !== undefined) {
-          this.logPrepareRejected(profileId, sessionId, "meta_unreadable_stat");
-        }
-        throw new ProfileStoreError(
-          "profile meta unreadable",
-          "profile_unrestorable",
-          undefined,
-          "meta_unreadable_stat",
-        );
+        this.rejectPrepare(profileId, sessionId, "meta_unreadable_stat", "profile meta unreadable");
       }
       const buffer = Buffer.alloc(st.size + 1);
       let total = 0;
@@ -1630,15 +1541,7 @@ export class ProfileStore {
       }
       if (total !== st.size) {
         // Shrank or grew mid-read — discard.
-        if (profileId !== undefined && sessionId !== undefined) {
-          this.logPrepareRejected(profileId, sessionId, "meta_unreadable_read");
-        }
-        throw new ProfileStoreError(
-          "profile meta unreadable",
-          "profile_unrestorable",
-          undefined,
-          "meta_unreadable_read",
-        );
+        this.rejectPrepare(profileId, sessionId, "meta_unreadable_read", "profile meta unreadable");
       }
       return buffer.subarray(0, total).toString("utf8");
     } finally {
@@ -1651,20 +1554,20 @@ export class ProfileStore {
   }
 
   /**
-   * Iterative lstat walk of a tree (round-5 finding 1). Throws
-   * ProfileStoreError(message, "profile_unrestorable") on the FIRST unsafe
-   * entry found — at any depth, including the root itself — carrying the
-   * entry's path relative to the walked root in `entry` (metadata only, for
-   * the structured log event). An entry is unsafe when it is:
+   * Iterative lstat walk of a tree. Throws ProfileStoreError(message,
+   * "profile_unrestorable") on the FIRST unsafe entry found — at any depth,
+   * including the root itself — carrying the entry's path relative to the
+   * walked root in `entry` (metadata only, for the structured log event). An
+   * entry is unsafe when it is:
    *   - a symlink (a planted link must never be followed by a later copy);
    *   - NOT a regular file or directory (FIFO, socket, device, … — a special
    *     file can hang cpSync or fail raw fs with an unstructured error);
    *   - a regular file with link count > 1 (a hardlink — hardlinks look like
    *     regular files and are copied, silently persisting host content).
-   * Raw fs errors (an entry vanishing mid-walk, an unreadable dir) propagate
-   * to the caller, which maps them to its own error.
+   * Raw fs errors propagate to the caller, which maps them to its own error.
    * readdirSync(withFileTypes) supplies the names; the lstat per entry is the
-   * authoritative type check (dirent types can be DT_UNKNOWN on some filesystems).
+   * authoritative type check (dirent types can be DT_UNKNOWN on some
+   * filesystems).
    */
   private assertTreeEntriesSafe(root: string, message: string): void {
     const stack: string[] = [root];

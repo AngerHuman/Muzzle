@@ -45,6 +45,24 @@ export function checkForwardedServerCerts(
   readEmbeddedServerCerts(env, exclaveName);
 }
 
+/**
+ * The identity provisioning one artifact build carries (0.10.10 T24b): the
+ * legacy embedded client cert/key pair, or the enrollment token — never
+ * both. The pair counts only when BOTH halves are present; anything else
+ * falls back to the enrollment token (an absent token yields no identity
+ * fields), so a partial pair can never embed half an identity.
+ */
+export function artifactIdentity(
+  clientCert: string | undefined,
+  clientKey: string | undefined,
+  enrollToken: string | undefined,
+): { clientCert?: string; clientKey?: string; enrollToken?: string } {
+  if (clientCert !== undefined && clientKey !== undefined) {
+    return { clientCert, clientKey };
+  }
+  return enrollToken !== undefined ? { enrollToken } : {};
+}
+
 export interface ArtifactBuildInput {
   config: ServerConfig;
   exclaveId: string;
@@ -307,10 +325,7 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
         exclaveTcpPort: input.exclaveTcpPort,
         // 0.10.10 T24b: the mock manifest mirrors the real build dichotomy —
         // legacy client cert/key, or the enrollment token, never both.
-        ...(input.clientCert !== undefined && input.clientKey !== undefined
-          ? { clientCert: input.clientCert, clientKey: input.clientKey }
-          : {}),
-        ...(input.enrollToken !== undefined ? { enrollToken: input.enrollToken } : {}),
+        ...artifactIdentity(input.clientCert, input.clientKey, input.enrollToken),
         // 0.10.11: additive — present only when the Hub opted into HTTP enrollment.
         ...(input.config.enrollAllowHttp ? { enrollAllowHttp: true } : {}),
         serverCert: input.serverCertPem,

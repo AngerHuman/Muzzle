@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import { normalizeSnapshotCompanion } from "@muzzle/protocol/browser-dto";
+import { type NavigatorErrorCode, normalizeSnapshotCompanion } from "@muzzle/protocol/browser-dto";
 import { MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
 import {
   mediaContentRange,
@@ -15,14 +15,18 @@ import {
   EmptyBodyDto,
   FillSecretDto,
   GcProfilesDto,
+  LiveFrameDto,
   NavigateDto,
   OpenSessionDto,
+  OperatorInputDto,
   ProfilePathDto,
   ReloadDto,
   RevokeStaleDto,
   SessionPathDto,
   SnapshotDto,
+  TakeoverStateDto,
 } from "./dto";
+import { InputGateError } from "./input-gate";
 import type { SessionService } from "./session-service";
 import { logLine, type NavigateResult, NavigatorError, UnknownSessionError } from "./sessions";
 import { NAVIGATOR_VERSION } from "./version";
@@ -49,12 +53,15 @@ type SessionRouteName =
   | "fillSecret"
   | "screenshot"
   | "screenshotArtifact"
+  | "liveFrame"
+  | "operatorInput"
+  | "takeoverState"
   | "closeSession"
   | "getUrl"
   | "downloads";
 /** GET /sessions/:sessionId/artifacts/:artifactId — Hub-only artifact relay. */
 type ArtifactRouteName = "artifact";
-/** DELETE /profiles/:profileId — Hub-driven saved-profile delete (Phase 1). */
+/** DELETE /profiles/:profileId — Hub-driven saved-profile delete. */
 type ProfileRouteName = "deleteProfile";
 type RouteName = GlobalRouteName | SessionRouteName | ArtifactRouteName | ProfileRouteName;
 
@@ -74,6 +81,9 @@ const ROUTE_METHODS: Record<RouteName, string> = {
   fillSecret: "POST",
   screenshot: "POST",
   screenshotArtifact: "POST",
+  liveFrame: "POST",
+  operatorInput: "POST",
+  takeoverState: "POST",
   closeSession: "POST",
   getUrl: "POST",
   downloads: "POST",
@@ -92,6 +102,9 @@ const SESSION_ACTION_ROUTES: Record<string, SessionRouteName> = {
   "fill-secret": "fillSecret",
   screenshot: "screenshot",
   "screenshot-artifact": "screenshotArtifact",
+  "live-frame": "liveFrame",
+  "operator-input": "operatorInput",
+  "takeover-state": "takeoverState",
   close: "closeSession",
   url: "getUrl",
   downloads: "downloads",
@@ -102,10 +115,9 @@ function matchRoute(pathname: string): MatchedRoute | null {
   if (pathname === "/sessions") return { name: "openSession", sessionId: null };
   if (pathname === "/admin/kill") return { name: "killAll", sessionId: null };
   if (pathname === "/admin/revoke-stale") return { name: "revokeStale", sessionId: null };
-  // Phase 1: Hub startup orphan GC for saved profiles.
+  // Hub startup orphan GC for saved profiles.
   if (pathname === "/admin/gc-profiles") return { name: "gcProfiles", sessionId: null };
-  // Phase 1: Hub-driven saved-profile delete (secret/exclave cascades,
-  // browser_profile_delete). DELETE /profiles/:profileId.
+  // Hub-driven saved-profile delete (secret/exclave cascades).
   const profileMatch = /^\/profiles\/([^/]+)$/.exec(pathname);
   if (profileMatch !== null) {
     const profileId = profileMatch[1];
@@ -121,10 +133,8 @@ function matchRoute(pathname: string): MatchedRoute | null {
     if (name === undefined) return null;
     return { name, sessionId: rawId };
   }
-  // Phase 1 admin artifact relay: GET /sessions/:sessionId/artifacts/:artifactId
-  // (control-token auth, Hub-only — operators reach artifacts only through
-  // the Hub proxying this route; no Web UI consumer exists yet, this is the
-  // backend contract for a future Phase 2 UI/API client).
+  // Hub-only artifact relay (control-token auth; operators reach artifacts
+  // only through the Hub proxying this route).
   const artifactMatch = /^\/sessions\/([^/]+)\/artifacts\/([^/]+)$/.exec(pathname);
   if (artifactMatch !== null) {
     const sessionId = artifactMatch[1];
@@ -140,6 +150,20 @@ function json(status: number, body: Record<string, unknown>): Response {
     status,
     headers: { "content-type": "application/json" },
   });
+}
+
+/**
+ * Error responses carry a protocol `NavigatorErrorCode` (CR22-01): a new raw
+ * error literal fails compile until it joins the shared vocabulary, so the
+ * Hub's exhaustive map keeps classifying every code this API can emit. The
+ * serialized body is byte-identical to a hand-written `{ error: ... }` literal.
+ */
+function jsonError(
+  status: number,
+  code: NavigatorErrorCode,
+  extra: Record<string, unknown> = {},
+): Response {
+  return json(status, { error: code, ...extra });
 }
 
 function authorize(req: Request, expectedToken: string): boolean {
@@ -163,37 +187,56 @@ async function readValidatedBody<T>(req: Request, Dto: ValidatorClass<T>): Promi
   const body = await readBoundedJsonBody(req);
   if (!body.ok) {
     return body.error === "payload_too_large"
-      ? { ok: false, response: json(413, { error: "payload_too_large" }) }
-      : { ok: false, response: json(422, { error: "bad_request" }) };
+      ? { ok: false, response: jsonError(413, "payload_too_large") }
+      : { ok: false, response: jsonError(422, "bad_request") };
   }
   // An empty body reads as {} — the DTO decides whether that is acceptable.
   const raw: unknown = body.empty ? {} : body.value;
   const parsed = Dto.validate<T>(raw);
   return parsed.ok
     ? { ok: true, value: parsed.value }
-    : { ok: false, response: json(422, { error: "bad_request" }) };
+    : { ok: false, response: jsonError(422, "bad_request") };
+}
+
+/**
+ * Validated-body route arm wrapper: read + DTO-validate the body (413/422
+ * mapping inside readValidatedBody), then run the arm with the parsed value.
+ * Body-less routes (health, artifact, deleteProfile) never come through here.
+ */
+async function withBody<T>(
+  req: Request,
+  Dto: ValidatorClass<T>,
+  run: (value: T) => Promise<Response>,
+): Promise<Response> {
+  const body = await readValidatedBody(req, Dto);
+  if (!body.ok) return body.response;
+  return run(body.value);
 }
 
 function navigatorErrorResponse(err: unknown): Response {
   if (err instanceof UnknownSessionError) {
-    return json(404, { error: "unknown_session" });
+    return jsonError(404, "unknown_session");
+  }
+  if (err instanceof InputGateError) {
+    // HITP Phase 1 PR 2: the shared input gate's browser-chrome shortcut
+    // refusal (operator-input) answers 422 with the structured
+    // shortcut_blocked wire code. The gate's message is fixed sanitized
+    // text; the Hub maps the code, never the text.
+    return jsonError(422, "shortcut_blocked");
   }
   if (err instanceof NavigatorError) {
     // NavigatorError messages are sanitized by construction in sessions.ts.
     // The structured code is serialized so the Hub can map by code, not
     // message substring (e.g. screenshot_too_large).
-    return json(500, {
-      error: err.code ?? "navigator_error",
-      message: err.message,
-    });
+    return jsonError(500, err.code ?? "navigator_error", { message: err.message });
   }
   // Unexpected errors are never echoed: they can embed page content or values.
-  return json(500, { error: "navigator_error", message: "internal error" });
+  return jsonError(500, "navigator_error", { message: "internal error" });
 }
 
 /**
  * Serialize a NavigateResult-shaped answer — shared by the navigate and
- * reload (0.9.19) routes, which return the same result shape.
+ * reload routes, which return the same result shape.
  */
 function navigationResultJson(result: NavigateResult): Response {
   return json(200, {
@@ -201,27 +244,19 @@ function navigationResultJson(result: NavigateResult): Response {
     url: result.url,
     title: result.title,
     challenge: result.challenge,
-    // Round-5 finding 9: surface the HTTP status of the main-frame
-    // response (a 4xx/5xx error page is a successful navigation).
+    // Surface the HTTP status of the main-frame response (a 4xx/5xx error
+    // page is a successful navigation).
     ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
-    // SpeedUp Phase 2: opt-in includeSnapshot — the bounded post-op
-    // snapshot, or a structured omission reason (never a failure of
-    // the navigation itself).
     ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
     ...(result.snapshotOmitted !== undefined ? { snapshotOmitted: result.snapshotOmitted } : {}),
-    // 0.9.21: the effective mode of the included snapshot (audit metadata).
     ...(result.snapshotModeEffective !== undefined
       ? { snapshotModeEffective: result.snapshotModeEffective }
       : {}),
-    // 0.9.3: opt-in inline screenshot — the bounded inline JPEG, its
-    // structured omission reason, or the auto-mode dedup marker.
     ...(result.screenshot !== undefined ? { screenshot: result.screenshot } : {}),
     ...(result.screenshotOmitted !== undefined
       ? { screenshotOmitted: result.screenshotOmitted }
       : {}),
     ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
-    // A navigation that triggered a file download carries its
-    // metadata-only descriptor (bytes over the direct :9444 path).
     ...(result.download !== undefined ? { download: result.download } : {}),
   });
 }
@@ -234,21 +269,21 @@ async function handle(
   revokeStale: (hubBootId: string) => Promise<number>,
 ): Promise<Response> {
   if (!authorize(req, token)) {
-    return json(401, { error: "unauthorized" });
+    return jsonError(401, "unauthorized");
   }
   const route = matchRoute(url.pathname);
   if (route === null) {
-    return json(404, { error: "not_found" });
+    return jsonError(404, "not_found");
   }
   if (req.method !== ROUTE_METHODS[route.name]) {
-    return json(405, { error: "method_not_allowed" });
+    return jsonError(405, "method_not_allowed");
   }
   if (route.sessionId !== null) {
     // A malformed id can never name a live session; SessionPathDto is a
     // non-transforming check, so the raw segment remains the validated value.
     const parsedId = SessionPathDto.validate({ sessionId: route.sessionId });
     if (!parsedId.ok) {
-      return json(404, { error: "unknown_session" });
+      return jsonError(404, "unknown_session");
     }
   }
 
@@ -262,188 +297,220 @@ async function handle(
           sessions: service.sessionCount(),
           version: NAVIGATOR_VERSION,
         });
-      case "openSession": {
-        const body = await readValidatedBody(req, OpenSessionDto);
-        if (!body.ok) return body.response;
-        const result = await service.openSession(body.value);
-        return json(201, {
-          ok: true,
-          sessionId: body.value.sessionId,
-          // Phase 1: a profile-bound open answers its restore status.
-          ...(result.profileStatus !== undefined ? { profileStatus: result.profileStatus } : {}),
+      case "openSession":
+        return await withBody(req, OpenSessionDto, async (input) => {
+          const result = await service.openSession(input);
+          return json(201, {
+            ok: true,
+            sessionId: input.sessionId,
+            // A profile-bound open answers its restore status.
+            ...(result.profileStatus !== undefined ? { profileStatus: result.profileStatus } : {}),
+          });
         });
-      }
-      case "navigate": {
-        const body = await readValidatedBody(req, NavigateDto);
-        if (!body.ok) return body.response;
-        // 0.9.7: a snapshotMode with includeSnapshot omitted implies the
-        // snapshot — normalize to includeSnapshot: true so the mode reaches
-        // the capture (an explicit false + mode was rejected by the DTO).
-        const navigateInput = normalizeSnapshotCompanion(body.value);
-        const result = await service.navigate(route.sessionId, navigateInput.url, {
-          ...(navigateInput.waitUntil !== undefined ? { waitUntil: navigateInput.waitUntil } : {}),
-          ...(navigateInput.includeSnapshot !== undefined
-            ? { includeSnapshot: navigateInput.includeSnapshot }
-            : {}),
-          ...(navigateInput.snapshotMode !== undefined
-            ? { snapshotMode: navigateInput.snapshotMode }
-            : {}),
-          ...(navigateInput.includeScreenshot !== undefined
-            ? { includeScreenshot: navigateInput.includeScreenshot }
-            : {}),
+      case "navigate":
+        return await withBody(req, NavigateDto, async (input) => {
+          // A snapshotMode with includeSnapshot omitted implies the snapshot
+          // — normalize to includeSnapshot: true so the mode reaches the
+          // capture (an explicit false + mode was rejected by the DTO).
+          const navigateInput = normalizeSnapshotCompanion(input);
+          const result = await service.navigate(route.sessionId, navigateInput.url, {
+            ...(navigateInput.waitUntil !== undefined
+              ? { waitUntil: navigateInput.waitUntil }
+              : {}),
+            ...(navigateInput.includeSnapshot !== undefined
+              ? { includeSnapshot: navigateInput.includeSnapshot }
+              : {}),
+            ...(navigateInput.snapshotMode !== undefined
+              ? { snapshotMode: navigateInput.snapshotMode }
+              : {}),
+            ...(navigateInput.includeScreenshot !== undefined
+              ? { includeScreenshot: navigateInput.includeScreenshot }
+              : {}),
+          });
+          return navigationResultJson(result);
         });
-        return navigationResultJson(result);
-      }
-      case "reload": {
-        // 0.9.19: browser.reload — reloads the CURRENT document in place
-        // (page.reload). The body is the shared browser_reload contract
-        // WITHOUT a url (STRICT: a url key is rejected with 422); the
-        // navigator refuses a non-HTTPS current document with not_allowed
-        // before reloading.
-        const body = await readValidatedBody(req, ReloadDto);
-        if (!body.ok) return body.response;
-        // 0.9.7: a snapshotMode with includeSnapshot omitted implies the
-        // snapshot — normalize to includeSnapshot: true so the mode reaches
-        // the capture (an explicit false + mode was rejected by the DTO).
-        const reloadInput = normalizeSnapshotCompanion(body.value);
-        const result = await service.reload(route.sessionId, {
-          ...(reloadInput.waitUntil !== undefined ? { waitUntil: reloadInput.waitUntil } : {}),
-          ...(reloadInput.includeSnapshot !== undefined
-            ? { includeSnapshot: reloadInput.includeSnapshot }
-            : {}),
-          ...(reloadInput.snapshotMode !== undefined
-            ? { snapshotMode: reloadInput.snapshotMode }
-            : {}),
-          ...(reloadInput.includeScreenshot !== undefined
-            ? { includeScreenshot: reloadInput.includeScreenshot }
-            : {}),
+      case "reload":
+        return await withBody(req, ReloadDto, async (input) => {
+          // browser.reload — reloads the CURRENT document in place
+          // (page.reload). The body is the shared browser_reload contract
+          // WITHOUT a url (STRICT: a url key is rejected with 422); the
+          // navigator refuses a non-HTTPS current document with not_allowed
+          // before reloading.
+          const reloadInput = normalizeSnapshotCompanion(input);
+          const result = await service.reload(route.sessionId, {
+            ...(reloadInput.waitUntil !== undefined ? { waitUntil: reloadInput.waitUntil } : {}),
+            ...(reloadInput.includeSnapshot !== undefined
+              ? { includeSnapshot: reloadInput.includeSnapshot }
+              : {}),
+            ...(reloadInput.snapshotMode !== undefined
+              ? { snapshotMode: reloadInput.snapshotMode }
+              : {}),
+            ...(reloadInput.includeScreenshot !== undefined
+              ? { includeScreenshot: reloadInput.includeScreenshot }
+              : {}),
+          });
+          return navigationResultJson(result);
         });
-        return navigationResultJson(result);
-      }
-      case "snapshot": {
-        // 0.9.2: the body carries the shared snapshot fields (optional mode
-        // "full" default / "compact" / "interactive" and maxDepth 1..32);
-        // {} remains valid (backward-compatible "full").
-        const body = await readValidatedBody(req, SnapshotDto);
-        if (!body.ok) return body.response;
-        const result = await service.snapshot(route.sessionId, {
-          ...(body.value.mode !== undefined ? { mode: body.value.mode } : {}),
-          ...(body.value.maxDepth !== undefined ? { maxDepth: body.value.maxDepth } : {}),
+      case "snapshot":
+        return await withBody(req, SnapshotDto, async (input) => {
+          // The body carries the shared snapshot fields (optional mode
+          // "full" default / "compact" / "interactive" and maxDepth 1..32);
+          // {} remains valid (backward-compatible "full").
+          const result = await service.snapshot(route.sessionId, {
+            ...(input.mode !== undefined ? { mode: input.mode } : {}),
+            ...(input.maxDepth !== undefined ? { maxDepth: input.maxDepth } : {}),
+          });
+          return json(200, {
+            ok: true,
+            snapshot: result.snapshot,
+            challenge: result.challenge,
+            // The effective mode (a requested "diff" may have fallen back to
+            // "compact") — metadata for the Hub's ops_log telemetry.
+            ...(result.modeEffective !== undefined ? { modeEffective: result.modeEffective } : {}),
+          });
         });
-        return json(200, {
-          ok: true,
-          snapshot: result.snapshot,
-          challenge: result.challenge,
-          // 0.9.21: the effective mode (a requested "diff" may have fallen
-          // back to "compact") — metadata for the Hub's ops_log telemetry.
-          ...(result.modeEffective !== undefined ? { modeEffective: result.modeEffective } : {}),
+      case "act":
+        return await withBody(req, ActDto, async (input) => {
+          // The body carries either a single action (failures throw and
+          // answer a coded 500) or a batched actions[] (fail-fast with
+          // per-action statuses in a well-formed ok:false result), plus the
+          // opt-in includeSnapshot; normalizeSnapshotCompanion maps an
+          // omitted includeSnapshot + snapshotMode to includeSnapshot: true
+          // (an explicit false + mode was rejected by the DTO).
+          const result = await service.act(route.sessionId, normalizeSnapshotCompanion(input));
+          return json(200, {
+            ok: result.ok,
+            url: result.url,
+            title: result.title,
+            urlChanged: result.urlChanged,
+            ...(result.actions !== undefined ? { actions: result.actions } : {}),
+            ...(result.stoppedReason !== undefined ? { stoppedReason: result.stoppedReason } : {}),
+            ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
+            ...(result.snapshotOmitted !== undefined
+              ? { snapshotOmitted: result.snapshotOmitted }
+              : {}),
+            ...(result.snapshotModeEffective !== undefined
+              ? { snapshotModeEffective: result.snapshotModeEffective }
+              : {}),
+            ...(result.screenshot !== undefined ? { screenshot: result.screenshot } : {}),
+            ...(result.screenshotOmitted !== undefined
+              ? { screenshotOmitted: result.screenshotOmitted }
+              : {}),
+            ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
+            ...(result.download !== undefined ? { download: result.download } : {}),
+          });
         });
-      }
-      case "act": {
-        const body = await readValidatedBody(req, ActDto);
-        if (!body.ok) return body.response;
-        // SpeedUp Phase 2: the body carries either a single action (the
-        // pre-SpeedUp shape — failures throw and answer a coded 500, exactly
-        // as before) or a batched actions[] (fail-fast with per-action
-        // statuses in a well-formed ok:false result), plus the opt-in
-        // includeSnapshot. 0.9.7: a snapshotMode with includeSnapshot omitted
-        // implies the snapshot — normalize to includeSnapshot: true so the
-        // mode reaches the capture (an explicit false + mode was rejected by
-        // the DTO).
-        const result = await service.act(route.sessionId, normalizeSnapshotCompanion(body.value));
-        return json(200, {
-          ok: result.ok,
-          url: result.url,
-          title: result.title,
-          urlChanged: result.urlChanged,
-          ...(result.actions !== undefined ? { actions: result.actions } : {}),
-          ...(result.stoppedReason !== undefined ? { stoppedReason: result.stoppedReason } : {}),
-          ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
-          ...(result.snapshotOmitted !== undefined
-            ? { snapshotOmitted: result.snapshotOmitted }
-            : {}),
-          // 0.9.21: the effective mode of the included snapshot (audit metadata).
-          ...(result.snapshotModeEffective !== undefined
-            ? { snapshotModeEffective: result.snapshotModeEffective }
-            : {}),
-          // 0.9.3: opt-in inline screenshot pass-through (the request
-          // fields ride inside the shared ActDto body automatically).
-          ...(result.screenshot !== undefined ? { screenshot: result.screenshot } : {}),
-          ...(result.screenshotOmitted !== undefined
-            ? { screenshotOmitted: result.screenshotOmitted }
-            : {}),
-          ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
-          // An action that triggered a file download carries its
-          // metadata-only descriptor (bytes over the direct :9444 path).
-          ...(result.download !== undefined ? { download: result.download } : {}),
+      case "fillSecret":
+        return await withBody(req, FillSecretDto, async (input) => {
+          const result = await service.fillSecret(route.sessionId, input);
+          return json(200, {
+            ok: true,
+            filled: result.filled,
+            status: result.status,
+            ...(result.challenge !== undefined ? { challenge: result.challenge } : {}),
+          });
         });
-      }
-      case "fillSecret": {
-        const body = await readValidatedBody(req, FillSecretDto);
-        if (!body.ok) return body.response;
-        const result = await service.fillSecret(route.sessionId, body.value);
-        return json(200, {
-          ok: true,
-          filled: result.filled,
-          status: result.status,
-          ...(result.challenge !== undefined ? { challenge: result.challenge } : {}),
+      case "screenshot":
+        return await withBody(req, EmptyBodyDto, async () => {
+          const result = await service.screenshot(route.sessionId);
+          return json(200, {
+            ok: true,
+            imageBase64: result.imageBase64,
+            mimeType: result.mimeType,
+          });
         });
-      }
-      case "screenshot": {
-        const body = await readValidatedBody(req, EmptyBodyDto);
-        if (!body.ok) return body.response;
-        const result = await service.screenshot(route.sessionId);
-        return json(200, {
-          ok: true,
-          imageBase64: result.imageBase64,
-          mimeType: result.mimeType,
+      case "screenshotArtifact":
+        return await withBody(req, EmptyBodyDto, async () => {
+          // Binary streaming: the capture is stored in the session-scoped
+          // ArtifactStore and answered as a metadata-only descriptor — the
+          // Hub passes it to capable clients, which fetch the raw bytes over
+          // the direct :9444 media path. No base64 here.
+          const result = await service.screenshotArtifact(route.sessionId);
+          return json(200, { ok: true, artifact: result.artifact });
         });
-      }
-      case "screenshotArtifact": {
-        // Binary streaming Phase 0: the capture is stored in the
-        // session-scoped ArtifactStore and answered as a metadata-only
-        // descriptor — the Hub passes it to capable clients, which fetch the
-        // raw bytes over the direct :9444 media path. No base64 here.
-        const body = await readValidatedBody(req, EmptyBodyDto);
-        if (!body.ok) return body.response;
-        const result = await service.screenshotArtifact(route.sessionId);
-        return json(200, { ok: true, artifact: result.artifact });
-      }
-      case "getUrl": {
-        const body = await readValidatedBody(req, EmptyBodyDto);
-        if (!body.ok) return body.response;
-        const url = service.getCurrentUrl(route.sessionId);
-        return json(200, { ok: true, url });
-      }
-      case "downloads": {
-        // browser.downloads: the session's completed download descriptors
-        // (bounded ring buffer, chronological oldest-first). Metadata only —
-        // the bytes are fetched over the direct :9444 media path.
-        const body = await readValidatedBody(req, EmptyBodyDto);
-        if (!body.ok) return body.response;
-        return json(200, { ok: true, downloads: service.listDownloads(route.sessionId) });
-      }
-      case "closeSession": {
-        // Phase 1: the close body carries saveProfile — FAIL-CLOSED: absent
-        // reads as no save. The Hub always sends an explicit value (true
-        // only for the agent's explicit browser.close, which auto-saves a
-        // profile-bound session; false for every forced path).
-        const body = await readValidatedBody(req, CloseSessionDto);
-        if (!body.ok) return body.response;
-        // Phase 1: the close answer carries the finalized recording
-        // descriptor (metadata only) when the session recorded video, and
-        // profileSaved when a profile-bound session was committed back.
-        const result = await service.closeSession(route.sessionId, {
-          ...(body.value.saveProfile !== undefined ? { saveProfile: body.value.saveProfile } : {}),
+      case "liveFrame":
+        // HITP Phase 1 PR 2: one operator live-view frame. {} is a valid
+        // body (every LiveFrameDto field is optional). Three answer shapes:
+        // a new frame (raw JPEG + X-Frame-* metadata headers), "unchanged"
+        // (the requester's lastSha256 matched — metadata only, zero pixel
+        // bytes) and "suppressed" (the disclosure protection refused the
+        // capture — the reason only, never an error, never pixels). Only
+        // metadata is logged (the per-request http line); pixel bytes never
+        // appear in any log.
+        return await withBody(req, LiveFrameDto, async (input) => {
+          const result = await service.captureLiveFrame(route.sessionId, input);
+          if (result.kind === "frame") {
+            return new Response(result.jpeg, {
+              status: 200,
+              headers: {
+                "content-type": "image/jpeg",
+                "content-length": String(result.jpeg.length),
+                "cache-control": "no-store",
+                "x-frame-sha256": result.sha256,
+                "x-frame-width": String(result.width),
+                "x-frame-height": String(result.height),
+              },
+            });
+          }
+          if (result.kind === "unchanged") {
+            return json(200, {
+              kind: "unchanged",
+              sha256: result.sha256,
+              width: result.width,
+              height: result.height,
+            });
+          }
+          return json(200, { kind: "suppressed", reason: result.reason });
         });
-        return json(200, {
-          ok: true,
-          ...(result.recording !== null ? { recording: result.recording } : {}),
-          ...(result.profileSaved ? { profileSaved: true } : {}),
+      case "operatorInput":
+        // HITP Phase 1 PR 2: one raw low-level operator input through the
+        // shared input gate. A refused browser-chrome combo throws
+        // InputGateError, mapped to 422 shortcut_blocked in
+        // navigatorErrorResponse; body violations answer 422 bad_request;
+        // unknown/closed sessions answer 404 unknown_session.
+        return await withBody(req, OperatorInputDto, async (input) => {
+          await service.operatorInput(route.sessionId, input);
+          return json(200, { ok: true });
         });
-      }
+      case "takeoverState":
+        // HITP Phase 1 PR 2: active:true suppresses recording fail-closed
+        // (irreversible); active:false releases every held key/button.
+        return await withBody(req, TakeoverStateDto, async (input) => {
+          await service.setTakeoverState(route.sessionId, input);
+          return json(200, { ok: true, active: input.active });
+        });
+      case "getUrl":
+        return await withBody(req, EmptyBodyDto, async () => {
+          const url = service.getCurrentUrl(route.sessionId);
+          return json(200, { ok: true, url });
+        });
+      case "downloads":
+        return await withBody(req, EmptyBodyDto, async () => {
+          // browser.downloads: the session's completed download descriptors
+          // (bounded ring buffer, chronological oldest-first). Metadata only
+          // — the bytes are fetched over the direct :9444 media path.
+          return json(200, { ok: true, downloads: service.listDownloads(route.sessionId) });
+        });
+      case "closeSession":
+        return await withBody(req, CloseSessionDto, async (input) => {
+          // The close body carries saveProfile — FAIL-CLOSED: absent reads as
+          // no save. The Hub always sends an explicit value (true only for
+          // the agent's explicit browser.close, which auto-saves a
+          // profile-bound session; false for every forced path).
+          const result = await service.closeSession(route.sessionId, {
+            ...(input.saveProfile !== undefined ? { saveProfile: input.saveProfile } : {}),
+          });
+          // The close answer carries the finalized recording descriptor
+          // (metadata only) when the session recorded video, and profileSaved
+          // when a profile-bound session was committed back.
+          return json(200, {
+            ok: true,
+            ...(result.recording !== null ? { recording: result.recording } : {}),
+            ...(result.profileSaved ? { profileSaved: true } : {}),
+          });
+        });
       case "artifact": {
-        // Phase 1: Hub-only artifact download with Range (RFC 9110) support.
+        // Hub-only artifact download with Range (RFC 9110) support.
         // Control-token auth ran in handle(); the path ids are DTO-validated
         // (a malformed id can never name anything — 404). The artifact must
         // be bound to the session (active session or closed recording); the
@@ -452,24 +519,24 @@ async function handle(
         // destroyed on close/revoke. Logs carry ids/sizes only — never bytes.
         const parsedArtifactId = ArtifactIdDto.validate({ artifactId: route.artifactId });
         if (!parsedArtifactId.ok) {
-          return json(404, { error: "not_found" });
+          return jsonError(404, "not_found");
         }
         const artifact = service.lookupControlArtifact(
           route.sessionId,
           parsedArtifactId.value.artifactId,
         );
         if (artifact === null) {
-          return json(404, { error: "not_found" });
+          return jsonError(404, "not_found");
         }
         const rangeParsed = MediaRangeHeaderDto.validate({
           range: req.headers.get("range") ?? undefined,
         });
         if (!rangeParsed.ok) {
-          return json(400, { error: "bad_request" });
+          return jsonError(400, "bad_request");
         }
         const resolution = resolveMediaRange(rangeParsed.value.range, artifact.byteLength);
         if (resolution.kind === "syntax") {
-          return json(400, { error: "bad_request" });
+          return jsonError(400, "bad_request");
         }
         if (resolution.kind === "multi" || resolution.kind === "unsatisfiable") {
           return new Response(null, {
@@ -488,7 +555,7 @@ async function handle(
             : artifact.data;
         const opened = service.openControlArtifactStream(route.sessionId, body);
         if (opened === null) {
-          return json(429, { error: "media_stream_cap" });
+          return jsonError(429, "media_stream_cap");
         }
         const headers = new Headers({
           "content-type": artifact.mimeType,
@@ -519,42 +586,40 @@ async function handle(
           headers,
         });
       }
-      case "killAll": {
-        const body = await readValidatedBody(req, EmptyBodyDto);
-        if (!body.ok) return body.response;
-        await service.killAll();
-        return json(200, { ok: true });
-      }
-      case "revokeStale": {
-        // Hub startup after a restart — close every session registered
-        // under an older hubBootId (browser sessions + ingress registrations).
-        const body = await readValidatedBody(req, RevokeStaleDto);
-        if (!body.ok) return body.response;
-        const closed = await revokeStale(body.value.hubBootId);
-        return json(200, { ok: true, revoked: closed });
-      }
-      case "gcProfiles": {
-        // Phase 1: Hub startup orphan GC — delete every saved profile not in
-        // the Hub's live list and wipe .staging leftovers. Live and
-        // in-flight sessions are always protected (gcSavedProfiles passes
-        // their ids through to the store).
-        const body = await readValidatedBody(req, GcProfilesDto);
-        if (!body.ok) return body.response;
-        const removed = service.gcSavedProfiles(body.value.keepProfileIds);
-        logLine({
-          event: "profiles.gc",
-          removed: removed.removedProfiles.length,
+      case "killAll":
+        return await withBody(req, EmptyBodyDto, async () => {
+          await service.killAll();
+          return json(200, { ok: true });
         });
-        return json(200, { ok: true, removed: removed.removedProfiles.length });
-      }
+      case "revokeStale":
+        return await withBody(req, RevokeStaleDto, async (input) => {
+          // Hub startup after a restart — close every session registered
+          // under an older hubBootId (browser sessions + ingress
+          // registrations).
+          const closed = await revokeStale(input.hubBootId);
+          return json(200, { ok: true, revoked: closed });
+        });
+      case "gcProfiles":
+        return await withBody(req, GcProfilesDto, async (input) => {
+          // Hub startup orphan GC — delete every saved profile not in the
+          // Hub's live list and wipe .staging leftovers. Live and in-flight
+          // sessions are always protected (gcSavedProfiles passes their ids
+          // through to the store).
+          const removed = service.gcSavedProfiles(input.keepProfileIds);
+          logLine({
+            event: "profiles.gc",
+            removed: removed.removedProfiles.length,
+          });
+          return json(200, { ok: true, removed: removed.removedProfiles.length });
+        });
       case "deleteProfile": {
-        // Phase 1: Hub-driven saved-profile delete (secret/exclave cascade,
-        // browser_profile_delete). Best-effort by construction: the Hub
-        // has already deleted its registry row (fail-closed), so an absent
+        // Hub-driven saved-profile delete (secret/exclave cascade,
+        // browser_profile_delete). Best-effort by construction: the Hub has
+        // already deleted its registry row (fail-closed), so an absent
         // profile is not an error here.
         const parsedId = ProfilePathDto.validate({ profileId: route.profileId });
         if (!parsedId.ok) {
-          return json(422, { error: "bad_request" });
+          return jsonError(422, "bad_request");
         }
         const deleted = service.deleteSavedProfile(parsedId.value.profileId);
         logLine({
@@ -643,7 +708,7 @@ export function startControlApi(options: ControlApiOptions): ReturnType<typeof B
         );
       } catch {
         // Never echo unexpected errors: they can embed page content or values.
-        response = json(500, { error: "navigator_error", message: "internal error" });
+        response = jsonError(500, "navigator_error", { message: "internal error" });
       }
       // One structured line per request; path only, never query or bodies.
       logLine({

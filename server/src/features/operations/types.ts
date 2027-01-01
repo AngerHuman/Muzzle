@@ -155,6 +155,15 @@ export interface OperationsServiceDeps {
   adminEvents?: { broadcast(event: AdminEvent): void };
   /** The bounded value-free admin projection of one row (PR 2 approvals feature). */
   projectOperation?: (row: OperationRow) => AdminOperationProjection;
+  /**
+   * Optional post-cancel hook (HITP Phase 1 PR 3): fired by the operations
+   * wire handler AFTER a successful `operations.cancel`, with the cancelled
+   * row's snapshot, so a capability adapter (the browser takeover state
+   * machine) can release its own live state. The hook runs after the cancel
+   * committed; it must not re-cancel the row. Absent means no adapter
+   * reacts (PR 1/2 deps bags, headless uses).
+   */
+  onOperationCancelled?: (snapshot: OperationSnapshot) => void;
 }
 
 /** The validated input of `createOperation` (the adapter-facing creation seam). */

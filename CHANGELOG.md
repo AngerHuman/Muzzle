@@ -1,5 +1,32 @@
 # CHANGELOG
 
+## [0.10.24](https://github.com/AngerHuman/Muzzle/compare/v0.10.23...v0.10.24) (2027-01-01)
+
+
+### Miscellaneous Chores
+
+* release 0.10.24 ([836309c](https://github.com/AngerHuman/Muzzle/commit/836309c88e014686473ad083310ea59db0bd54d2))
+
+## [0.10.23](https://github.com/AngerHuman/Muzzle/compare/v0.10.14...v0.10.23) (2027-01-01)
+
+
+### Bug Fixes
+
+* **client:** CR15-02 move @IsOptional() below constraints in McpStateDto ([4819b71](https://github.com/AngerHuman/Muzzle/commit/4819b71c36aa172aef0bb61bd3468f933a36da98))
+* **coverage,docs:** CR23-01 — release 0.10.23 epic sign-off: upgrade note with CR15-CR22 measured LOC accounting, wire/SQLite compatibility bounds, CR20 parity evidence, full verification matrix with honest skips/blockers; coverage ratchet held at 92 (pre-existing .sql.d.ts gate failure recorded) ([e55d169](https://github.com/AngerHuman/Muzzle/commit/e55d16900b4adc9b218a6cb7589afbd2c2aa5a54))
+* **coverage:** CR23-01 follow-up: exclude *.d.ts declaration files from gate walk ([e8b277e](https://github.com/AngerHuman/Muzzle/commit/e8b277ea89f0cc8a1f5602488e73be1dadaeeba9))
+* **scripts:** CR15-05 follow-up — placeholder regex digits, restore hardening smoke, fix stale doc pointers ([f9669ec](https://github.com/AngerHuman/Muzzle/commit/f9669ecc97fafc00988191352095c126226dbd8e))
+* **server,navigator:** CR22-01 — own-property Hub-code lookup fails closed on inherited names; control-api error literals typed against NavigatorErrorCode ([c9825a1](https://github.com/AngerHuman/Muzzle/commit/c9825a1b342ab3f7256548f23fa78fd7858b35bb))
+* **server:** CR19-01 — navigator-client validateOrThrow + nested challenge DTO + response spread ([05edc0d](https://github.com/AngerHuman/Muzzle/commit/05edc0dca62a0007435eb7ebc80f3327c3d5c0be))
+* **validator:** CR22-04 — emit null-admitting schemas for @IsNullable with @IsIn (enum widened with JSON null, no-type-hint case covered) ([199c2e8](https://github.com/AngerHuman/Muzzle/commit/199c2e8fad7e52e01ee83463f01c599ef4b37618))
+* **validator:** CR22-04 — harden JSON-Schema emitter (unknown fields keys throw, @IsNullable emitted) ([1cacb15](https://github.com/AngerHuman/Muzzle/commit/1cacb1503a60de79587fb783f3f4ba22b13610f0))
+* **web:** CR17-01 — consolidate duplicate Escape keydown listeners onto one window listener ([73eb990](https://github.com/AngerHuman/Muzzle/commit/73eb990f56ef4237541e4212aae38e3e42cf4b4c))
+
+
+### Miscellaneous Chores
+
+* release 0.10.23 ([521c9c5](https://github.com/AngerHuman/Muzzle/commit/521c9c5d4e739ca9fcd1164ab394cf6851e2230d))
+
 ## [0.10.14](https://github.com/AngerHuman/Muzzle/compare/v0.10.13...v0.10.14) (2026-12-30)
 
 

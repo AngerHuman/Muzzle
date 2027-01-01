@@ -139,4 +139,30 @@ describe("Validator (static-inheritance base class)", () => {
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.value.value).toBe("ok");
   });
+
+  test("validateOrThrow returns the parsed value when valid", () => {
+    class ThrowDto extends Validator {
+      @IsString()
+      name: string;
+    }
+
+    const value = ThrowDto.validateOrThrow({ name: "x" }, () => new Error("unused"));
+    expect(value.name).toBe("x");
+  });
+
+  test("validateOrThrow throws toError(issues) when invalid", () => {
+    class ThrowDto extends Validator {
+      @IsString()
+      name: string;
+    }
+
+    let seen: readonly { path: string }[] = [];
+    expect(() =>
+      ThrowDto.validateOrThrow({ name: 42 }, (issues) => {
+        seen = issues;
+        return new Error(`bad ${issues[0]?.path}`);
+      }),
+    ).toThrow("bad name");
+    expect(seen[0]?.path).toBe("name");
+  });
 });

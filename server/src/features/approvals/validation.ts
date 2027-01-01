@@ -145,8 +145,9 @@ export function parseApprovalsQuery(query: URLSearchParams): ApprovalsQuery {
   });
 
   const beforeParam = query.get("before");
+  // Validated value passes through; only derived `before`/defaulted `limit` are added.
   return {
-    ...(parsed.status !== undefined ? { status: parsed.status } : {}),
+    ...parsed,
     ...(beforeParam !== null && beforeParam !== ""
       ? { before: parseBeforeCursor(beforeParam) }
       : {}),

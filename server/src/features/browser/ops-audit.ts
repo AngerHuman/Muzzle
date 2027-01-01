@@ -16,6 +16,8 @@
 import {
   BROWSER_ACT_ACTIONS,
   BROWSER_SNAPSHOT_MODES,
+  BROWSER_TAKEOVER_REASON_MAX_LENGTH,
+  BROWSER_TAKEOVER_REASON_RE,
   BROWSER_WAIT_UNTIL_VALUES,
   type BrowserSnapshotMode,
   MAX_BATCH_ACTIONS,
@@ -273,6 +275,47 @@ function snapshotErrorAuditParams(raw: unknown): Record<string, unknown> {
 }
 
 /**
+ * HITP Phase 1 PR 3: the metadata-only observation a successful
+ * browser.request_takeover attaches to its outcome — the created (or
+ * idempotently returned) operation id, so the audit row records it without
+ * the raw payload ever riding the log.
+ */
+export class TakeoverRequestObservation {
+  constructor(readonly operationId: string) {}
+
+  /** The metadata-only shape merged into the audit row's params. */
+  metadata(): Record<string, unknown> {
+    return { operationId: this.operationId };
+  }
+}
+
+/**
+ * HITP Phase 1 PR 3: metadata-only audit params for
+ * browser.request_takeover — the FACT of the op (sessionId, the bounded
+ * reason, and the operation id via the outcome observation), never raw
+ * payloads. Constructed explicitly from the RAW wire params, never copied
+ * wholesale: a rejected request never reached the DTO, so its params may
+ * carry arbitrary keys/content. Only whitelisted, shape-gated fields (the
+ * session id wire shape, the reason's length/control-char shape) are
+ * re-derived for the log row.
+ */
+function takeoverRequestAuditParams(raw: unknown): Record<string, unknown> {
+  const params: Record<string, unknown> = {};
+  if (!isRecord(raw)) return params;
+  if (typeof raw.sessionId === "string" && SESSION_ID_RE.test(raw.sessionId)) {
+    params.sessionId = raw.sessionId;
+  }
+  if (
+    typeof raw.reason === "string" &&
+    raw.reason.length <= BROWSER_TAKEOVER_REASON_MAX_LENGTH &&
+    BROWSER_TAKEOVER_REASON_RE.test(raw.reason)
+  ) {
+    params.reason = raw.reason;
+  }
+  return params;
+}
+
+/**
  * The one audit policy object shared by every browser.* method:
  * - browser.act / browser.snapshot record exactly one metadata-only row
  *   per settled op (success or error): the FACT of the call (sessionId,
@@ -343,6 +386,18 @@ export class BrowserAuditPolicy implements OpAuditPolicy {
       const row = ordinaryAuditRow(ctx);
       const params = reloadAuditParams(ctx.params);
       if (observation instanceof BrowserResultObservation) {
+        Object.assign(params, observation.metadata());
+      }
+      return [{ ...row, params }];
+    }
+    // HITP Phase 1 PR 3: browser.request_takeover records the ordinary row
+    // shape with explicitly sanitized params (sessionId + the bounded reason
+    // via takeoverRequestAuditParams — never the raw params) plus the
+    // operation id through the TakeoverRequestObservation metadata.
+    if (ctx.method === "browser.request_takeover") {
+      const row = ordinaryAuditRow(ctx);
+      const params = takeoverRequestAuditParams(ctx.params);
+      if (observation instanceof TakeoverRequestObservation) {
         Object.assign(params, observation.metadata());
       }
       return [{ ...row, params }];

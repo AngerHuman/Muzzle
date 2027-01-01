@@ -24,7 +24,7 @@ import {
 } from "./mcp";
 import { isSudoGateInvocation, runSudoGate } from "./sudo-gate";
 import { Tool } from "./tools";
-import { BROWSER_TOOLS, BrowserFillSecretTool } from "./tools/browser";
+import { registerBrowserTools } from "./tools/browser";
 import { InjectSecretTool } from "./tools/inject";
 import { ListSecretsTool } from "./tools/list";
 import {
@@ -301,16 +301,10 @@ async function getState(): Promise<State> {
     // tools), instantiated from the shared BROWSER_TOOLS catalog so the
     // listed set cannot drift from the tool definitions. A Hub without the
     // browser.* capabilities rejects the calls locally; a disabled feature
-    // answers browser_disabled. Fail-closed.
-    const browserTools = BROWSER_TOOLS.map((BrowserTool) => new BrowserTool(api));
-    // 0.10.0 PR 3: the browser_fill_secret adapter registers its continuation
-    // so wait_for_operation claims a ready secret.browser operation through
-    // it — the claim result is value-free (field names and fill status only).
-    for (const tool of browserTools) {
-      if (tool instanceof BrowserFillSecretTool) {
-        continuations.register(tool.continuation);
-      }
-    }
+    // answers browser_disabled. Fail-closed. The loop itself (including the
+    // 0.10.0 PR 3 browser_fill_secret continuation registration) lives in
+    // registerBrowserTools so it is unit-testable.
+    const browserTools = registerBrowserTools(api, continuations);
     const tools: Tool[] = [
       plainSecretTool,
       new ListSecretsTool(api),

@@ -11,7 +11,7 @@ import {
   WireError,
   type WireFrame,
   type WireMessage,
-} from "./index";
+} from "../src/index";
 
 /** Runs `fn` and returns the code of the `WireError` it threw; anything else propagates. */
 export function codeOf(fn: () => unknown): string {

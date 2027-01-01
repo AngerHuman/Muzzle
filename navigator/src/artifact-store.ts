@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { type NavigatorErrorCode } from "@muzzle/protocol/browser-dto";
 import {
   DOWNLOAD_FILENAME_RE,
   MEDIA_ARTIFACT_MIME_TYPES,
@@ -37,9 +38,20 @@ import { IsIn, IsOptional, IsString, Matches, Validator } from "@muzzle/validato
  * navigator's mem_limit in docs/design/navigator.md).
  */
 
+/**
+ * The artifact-store failure codes, typed against the shared protocol
+ * NavigatorErrorCode vocabulary (CR22-01) so they cannot drift from the
+ * navigator -> Hub error-code boundary; the narrow union keeps the store's
+ * two refusal reasons explicit.
+ */
+type ArtifactErrorCode = Extract<
+  NavigatorErrorCode,
+  "artifact_too_large" | "artifact_quota_exceeded"
+>;
+
 export class ArtifactStoreError extends Error {
   constructor(
-    readonly code: "artifact_too_large" | "artifact_quota_exceeded",
+    readonly code: ArtifactErrorCode,
     message: string,
   ) {
     super(message);

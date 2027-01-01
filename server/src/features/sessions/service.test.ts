@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { openDatabase } from "../../core/db";
 import {
   closeSession,
-  countSessions,
+  countSessionsSummary,
   createSession,
   listSessions,
   toSessionRecord,
@@ -44,11 +44,11 @@ describe("session records", () => {
         userAgent: "test",
       });
       expect(session.exclave_name).toBe("test-exclave");
-      expect(countSessions(db, true)).toBe(1);
+      expect(countSessionsSummary(db).active).toBe(1);
       expect(listSessions(db, { exclaveId: "ex_test" })).toHaveLength(1);
 
       expect(closeSession(db, session.id, "exclave_closed")).toBe(true);
-      expect(countSessions(db, true)).toBe(0);
+      expect(countSessionsSummary(db).active).toBe(0);
 
       const closed = listSessions(db)[0];
       expect(closed?.closeReason).toBe("exclave_closed");

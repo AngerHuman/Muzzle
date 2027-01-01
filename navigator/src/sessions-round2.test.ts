@@ -24,8 +24,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
 import type { Browser, BrowserContext, Page } from "playwright-core";
+import { makeFakeOpHandle, runFakeInCtx } from "../test/fake-browser";
 import { EgressIngress } from "./egress-ingress";
-import { makeFakeOpHandle, runFakeInCtx } from "./fake-browser";
 import { SessionService } from "./session-service";
 import {
   DEFAULT_TYPE_BUDGET,

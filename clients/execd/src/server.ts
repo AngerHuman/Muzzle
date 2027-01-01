@@ -510,14 +510,9 @@ class Connection {
 
   private async prepare(params: Record<string, unknown>): Promise<ExecdPrepareResult> {
     const parsed = parseOpParams(PrepareParamsDto, params);
-    return this.serverOptions.executor.prepare(
-      {
-        command: parsed.command,
-        ...(parsed.args === undefined ? {} : { args: parsed.args }),
-        ...(parsed.cwd === undefined ? {} : { cwd: parsed.cwd }),
-      },
-      this.cred.uid,
-    );
+    // The validated value already is the exact prepare request shape (absent
+    // optionals are omitted by the validator), so it passes through as-is.
+    return this.serverOptions.executor.prepare(parsed, this.cred.uid);
   }
 
   private async exec(params: Record<string, unknown>): Promise<ExecdExecResult> {

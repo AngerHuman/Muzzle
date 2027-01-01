@@ -33,16 +33,21 @@
 import {
   Custom,
   IsArrayOf,
+  IsBlankAsAbsent,
   IsBoolean,
   IsIn,
   IsInt,
+  IsNumber,
   IsOptional,
   IsString,
+  JsonSchema,
   Matches,
   Max,
   MaxLength,
   Min,
+  MinLength,
   STRICT_VALIDATE_OPTIONS,
+  Trim,
   Type,
   ValidateBy,
   ValidateIf,
@@ -51,7 +56,7 @@ import {
   Validator,
 } from "@muzzle/validator";
 
-import { ID_SEGMENT_RE, NAVIGATE_URL_RE } from "./wire-shapes";
+import { ID_SEGMENT_RE, NAVIGATE_URL_RE, SHA256_HEX_RE } from "./wire-shapes";
 
 // --- 0.9.18 egress identity: shared locale/timezone validators ------------------
 //
@@ -181,6 +186,108 @@ export type BrowserFillStatus = (typeof BROWSER_FILL_STATUSES)[number];
  */
 export const BROWSER_CHALLENGE_KINDS = ["cloudflare", "anubis", "generic"] as const;
 export type BrowserChallengeKind = (typeof BROWSER_CHALLENGE_KINDS)[number];
+
+// --- navigator -> Hub error-code vocabulary (SSOT, CR22-01) -------------------
+
+/**
+ * The canonical list of every structured error code that can appear in the
+ * `error` field of a navigator control-API error response — the wire boundary
+ * the Hub's NAVIGATOR_ERROR_CODE_MAP (server/src/features/browser/error-catalog.ts)
+ * classifies exhaustively. Declared ONCE here so the producer (the navigator's
+ * NavigatorError / withTimeout / ArtifactStoreError codes) and the consumer
+ * (the Hub mapping table) cannot drift: a new navigator code fails compile on
+ * the producer side until it is added here, and fails compile on the Hub side
+ * until NAVIGATOR_ERROR_CODE_MAP classifies it.
+ *
+ * The list spans every code channel that reaches the Hub's `record.error`:
+ * NavigatorError.code literals, withTimeout timeout codes, the reveal-scan
+ * gate and drag act codes, the ProfileStoreError / ArtifactStoreError codes
+ * re-thrown as NavigatorError codes, the control-API's direct error literals,
+ * and the Hub-side transport codes (timeout, unreachable) the mapping table
+ * already classifies. Codes the Hub does not map keep their current behavior
+ * by an explicit `navigator_error` entry in the mapping table — never by
+ * silence.
+ */
+export const NAVIGATOR_ERROR_CODES = [
+  // Agent-actionable structured codes (keep their meaning through the Hub).
+  "act_dialog_auto_dismissed",
+  "act_fill_disabled",
+  "act_fill_not_fillable",
+  "act_native_control",
+  "act_native_shortcut",
+  // HITP Phase 1 PR 2: the operator-input gate's shortcut refusal (the
+  // control API answers 422 with this code when the shared input gate
+  // refuses a browser-chrome combo).
+  "shortcut_blocked",
+  "act_target_unresolvable",
+  "act_timeout",
+  "click_at_out_of_viewport",
+  "drag_failed",
+  "drag_out_of_viewport",
+  "drag_timeout",
+  "fill_cross_origin_target",
+  "fill_target_unresolvable",
+  "not_allowed",
+  "record_video_unavailable",
+  "reload_failed",
+  "reload_timeout",
+  "screenshot_blocked_sensitive",
+  "screenshot_timeout",
+  "screenshot_too_large",
+  "screenshot_unmaskable",
+  "snapshot_blocked_sensitive",
+  "snapshot_capture_failed",
+  "snapshot_not_settled",
+  "snapshot_timeout",
+  "snapshot_too_large",
+  "snapshot_unredactable",
+  // Open/lifecycle timeout codes (mapped to navigator_timeout).
+  "browser_close_timeout",
+  "close_lock_timeout",
+  "context_close_timeout",
+  "context_create_timeout",
+  "launch_timeout",
+  "page_create_timeout",
+  "proxy_stop_timeout",
+  // Launch/setup/unavailability codes.
+  "launch_failed",
+  "setup_failed",
+  "unreachable",
+  "timeout",
+  // Persistent-profile codes.
+  "profile_io",
+  "profile_storage_disabled",
+  "profile_storage_quota_exceeded",
+  "profile_unrestorable",
+  // Media artifact / download codes.
+  "artifact_quota_exceeded",
+  "artifact_too_large",
+  "download_failed",
+  "download_timeout",
+  "download_too_large",
+  // Session / grant boundary codes.
+  "unknown_session",
+  "grant_expired",
+  "ingress_not_configured",
+  // Navigator-internal codes that currently flatten to navigator_error; listed
+  // so the Hub mapping classifies them explicitly instead of by silence.
+  "artifact_store_unconfigured",
+  "fill_timeout",
+  "frame_mask_probe_timeout",
+  "frame_probe_timeout",
+  "navigate_timeout",
+  "profile_flush_timeout",
+  // Control-API direct error literals (transport-level answers).
+  "bad_request",
+  "media_stream_cap",
+  "method_not_allowed",
+  "navigator_error",
+  "not_found",
+  "payload_too_large",
+  "unauthorized",
+] as const;
+
+export type NavigatorErrorCode = (typeof NAVIGATOR_ERROR_CODES)[number];
 
 /**
  * The optional `profile` field of `browser.open`, shared as a base class:
@@ -563,6 +670,10 @@ function dragEndpointPredicate(_value: unknown, args?: ValidationArguments): boo
  * rejected, not stripped.
  */
 export class BrowserDragEndpointDto extends Validator {
+  @JsonSchema({
+    description:
+      "Snapshot ref from browser_snapshot (e12, possibly frame-qualified like f1e2); exactly one of ref or x+y per endpoint",
+  })
   @Matches(BROWSER_REF_RE, BROWSER_REF_MESSAGE)
   @IsString(BROWSER_REF_MESSAGE)
   @IsOptional()
@@ -573,12 +684,18 @@ export class BrowserDragEndpointDto extends Validator {
   })
   ref?: string;
 
+  @JsonSchema({
+    description: "Viewport pixel x (top-left origin); exactly one of ref or x+y per endpoint",
+  })
   @Max(MAX_CLICK_COORD, CLICK_COORD_MESSAGE)
   @Min(0, CLICK_COORD_MESSAGE)
   @IsInt(CLICK_COORD_MESSAGE)
   @IsOptional()
   x?: number;
 
+  @JsonSchema({
+    description: "Viewport pixel y (top-left origin); exactly one of ref or x+y per endpoint",
+  })
   @Max(MAX_CLICK_COORD, CLICK_COORD_MESSAGE)
   @Min(0, CLICK_COORD_MESSAGE)
   @IsInt(CLICK_COORD_MESSAGE)
@@ -839,6 +956,14 @@ function actCompanionsPredicate(_value: unknown, args?: ValidationArguments): bo
  * fields this version does not know is malformed input, never a silently
  * partial one.
  */
+@JsonSchema({
+  // MCP batch-item wording for the inherited drag endpoint fields (the
+  // top-level browser_act wording lives on the client's ActDto override).
+  fields: {
+    from: { description: "Drag source endpoint (drag items only)" },
+    to: { description: "Drag destination endpoint (drag items only)" },
+  },
+})
 export class BrowserActFieldsDto extends BrowserActDragFieldsDto {
   @ValidateBy({
     name: "actCompanions",
@@ -990,4 +1115,478 @@ export class BrowserActInputDto extends BrowserActDragFieldsDto {
   snapshotMode?: BrowserSnapshotMode;
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+// --- HITP Phase 1: operator live view + exclusive human takeover (PR 1) --------
+//
+// The shared contracts the later Phase 1 PRs wire up: the agent-facing
+// takeover request fields (PR 3), the navigator's operator-input / live-frame
+// / takeover-state bodies (PR 2) and the binary live-frame codec (Hub relay +
+// web console, PR 4). Declared ONCE here so the Hub, the navigator and the
+// web console cannot drift — the same split this module already uses for
+// browser_act. Every DTO is STRICT (unknown keys rejected, not stripped).
+//
+// The class-free takeover vocabulary (BROWSER_TAKEOVER_STATUSES /
+// BrowserTakeoverStatus / BROWSER_TAKEOVER_LIMITS) is declared in the
+// dependency-free ./browser-takeover module and re-exported HERE so existing
+// @muzzle/protocol/browser-dto consumers stay unchanged; ./admin imports the
+// status type from that pure module directly (keeping Validator subclasses
+// out of the web console's typecheck program).
+export {
+  BROWSER_TAKEOVER_LIMITS,
+  BROWSER_TAKEOVER_STATUSES,
+  type BrowserTakeoverStatus,
+} from "./browser-takeover";
+
+// --- browser.request_takeover fields (PR 3 wires the op) ------------------------
+
+/** Absolute cap for the optional takeover `reason` (bounded wire shape). */
+export const BROWSER_TAKEOVER_REASON_MAX_LENGTH = 240;
+export const BROWSER_TAKEOVER_REASON_MESSAGE =
+  "reason must be at most 240 characters and contain no control characters";
+
+/**
+ * The takeover `reason` shape: no C0 control characters and no DEL — a reason
+ * is echoed into admin events and audit metadata, so it must stay
+ * single-line printable text. Matching control characters is the point.
+ */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point — they must be rejected
+export const BROWSER_TAKEOVER_REASON_RE = /^[^\x00-\x1f\x7f]*$/;
+
+/**
+ * The shared `browser.request_takeover` FIELDS: an optional `reason` (trimmed;
+ * blank counts as absent; at most 240 chars; no control characters). It is a
+ * "fields" DTO — PR 3 extends it with the transport fields (sessionId) the
+ * way every other surface in this module does. STRICT options: unknown keys
+ * are rejected, not stripped.
+ *
+ * Decorator order is TC39 bottom-up: @IsOptional sits closest to the field
+ * (an absent value short-circuits), then @IsString, @Trim, @IsBlankAsAbsent
+ * (a whitespace-only reason trims to "" and counts as absent), then the
+ * @MaxLength/@Matches constraints on the trimmed value.
+ */
+export class BrowserRequestTakeoverFieldsDto extends Validator {
+  @JsonSchema({
+    description:
+      "Optional human-readable reason for the takeover request (trimmed, at most 240 chars, no control characters)",
+    maxLength: BROWSER_TAKEOVER_REASON_MAX_LENGTH,
+    pattern: "^[^\\u0000-\\u001F\\u007F]*$",
+  })
+  @Matches(BROWSER_TAKEOVER_REASON_RE, BROWSER_TAKEOVER_REASON_MESSAGE)
+  @MaxLength(BROWSER_TAKEOVER_REASON_MAX_LENGTH, BROWSER_TAKEOVER_REASON_MESSAGE)
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString(BROWSER_TAKEOVER_REASON_MESSAGE)
+  @IsOptional()
+  reason?: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+// --- operator-input (navigator POST /sessions/:id/operator-input, PR 2) --------
+
+/**
+ * The whitelisted low-level operator input actions (HITP Phase 1). These are
+ * RAW page.mouse.* / page.keyboard.* dispatches — no humanization (operator
+ * input is a human at the controls; the browser_act humanized locator clicks
+ * are a separate, unchanged path).
+ */
+export const OPERATOR_INPUT_ACTIONS = [
+  "mouse_move",
+  "mouse_down",
+  "mouse_up",
+  "click",
+  "dblclick",
+  "wheel",
+  "key_down",
+  "key_up",
+  "key_press",
+  "insert_text",
+] as const;
+export type OperatorInputAction = (typeof OPERATOR_INPUT_ACTIONS)[number];
+export const OPERATOR_INPUT_ACTIONS_MESSAGE =
+  "action must be one of mouse_move, mouse_down, mouse_up, click, dblclick, wheel, key_down, key_up, key_press, insert_text";
+
+/** The whitelisted mouse buttons for operator input. */
+export const OPERATOR_MOUSE_BUTTONS = ["left", "middle", "right"] as const;
+export type OperatorMouseButton = (typeof OPERATOR_MOUSE_BUTTONS)[number];
+export const OPERATOR_MOUSE_BUTTON_MESSAGE = 'button must be one of "left", "middle", "right"';
+
+/**
+ * Absolute cap for one operator-input viewport coordinate (x or y): a
+ * wire-shape bound only — the real semantic bound is the live viewport,
+ * checked fail-closed in the navigator at runtime (same split as
+ * MAX_CLICK_COORD). Coordinates are CSS viewport pixels, top-left origin.
+ */
+export const MAX_OPERATOR_COORD = 100_000;
+export const OPERATOR_COORD_MESSAGE = `x/y must be finite numbers between 0 and ${MAX_OPERATOR_COORD} (CSS viewport pixels)`;
+
+/** Absolute cap for one wheel delta (deltaX or deltaY), symmetric. */
+export const MAX_OPERATOR_WHEEL_DELTA = 10_000;
+export const OPERATOR_WHEEL_DELTA_MESSAGE = `deltaX/deltaY must be finite numbers between -${MAX_OPERATOR_WHEEL_DELTA} and ${MAX_OPERATOR_WHEEL_DELTA}`;
+
+/** operator-input `key` cap (wire shape). */
+export const OPERATOR_KEY_MAX_LENGTH = 64;
+export const OPERATOR_KEY_MESSAGE = `key must be a string of 1-${OPERATOR_KEY_MAX_LENGTH} characters without NUL bytes`;
+
+/** operator-input `text` cap (wire shape). */
+export const OPERATOR_TEXT_MAX_LENGTH = 512;
+export const OPERATOR_TEXT_MESSAGE = `text must be a string of 1-${OPERATOR_TEXT_MAX_LENGTH} characters without NUL bytes`;
+
+/** NUL-free key shape (the length bounds are @MinLength/@MaxLength's job). */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching the NUL byte is the point — it must be rejected
+export const OPERATOR_KEY_NO_NUL_RE = /^[^\x00]+$/;
+/** NUL-free text shape (the length bounds are @MinLength/@MaxLength's job). */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching the NUL byte is the point — it must be rejected
+export const OPERATOR_TEXT_NO_NUL_RE = /^[^\x00]+$/;
+
+/**
+ * The companion-rule failure message. Surface tests match on its substrings
+ * — keep them intact when editing.
+ */
+export const OPERATOR_COMPANIONS_MESSAGE =
+  "action companion fields are missing or conflicting: mouse_move takes x+y only (no button/deltaX/deltaY/key/text); mouse_down/mouse_up/click/dblclick take x+y and an optional button (no deltaX/deltaY/key/text); wheel takes x+y+deltaX+deltaY (no button/key/text); key_down/key_up/key_press take key only; insert_text takes text only";
+
+/**
+ * The operator-input cross-field companion rule (which of x/y/button/
+ * deltaX/deltaY/key/text must be present or absent for the action). Domain
+ * logic on top of the DTO shapes, shared by every surface through
+ * OperatorInputDto's @ValidateBy below. Raw values are compared by presence
+ * only — type/shape errors are the field-level decorators' job.
+ *
+ * - mouse_move: x+y REQUIRED, button FORBIDDEN (the dispatch ignores it —
+ *   a move carries no button), deltaX/deltaY/key/text FORBIDDEN;
+ * - mouse_down/mouse_up/click/dblclick: x+y REQUIRED, button optional,
+ *   deltaX/deltaY/key/text FORBIDDEN;
+ * - wheel: x+y+deltaX+deltaY REQUIRED, button/key/text FORBIDDEN;
+ * - key_down/key_up/key_press: key REQUIRED, everything else FORBIDDEN;
+ * - insert_text: text REQUIRED, everything else FORBIDDEN.
+ */
+export function operatorCompanionsOk(
+  action: unknown,
+  x: unknown,
+  y: unknown,
+  button: unknown,
+  deltaX: unknown,
+  deltaY: unknown,
+  key: unknown,
+  text: unknown,
+): boolean {
+  const noWheel = deltaX === undefined && deltaY === undefined;
+  const noKeyText = key === undefined && text === undefined;
+  const noCoords = x === undefined && y === undefined;
+  switch (action) {
+    case "mouse_move":
+      return x !== undefined && y !== undefined && button === undefined && noWheel && noKeyText;
+    case "mouse_down":
+    case "mouse_up":
+    case "click":
+    case "dblclick":
+      return x !== undefined && y !== undefined && noWheel && noKeyText;
+    case "wheel":
+      return (
+        x !== undefined &&
+        y !== undefined &&
+        deltaX !== undefined &&
+        deltaY !== undefined &&
+        button === undefined &&
+        noKeyText
+      );
+    case "key_down":
+    case "key_up":
+    case "key_press":
+      return key !== undefined && noCoords && button === undefined && noWheel && text === undefined;
+    case "insert_text":
+      return text !== undefined && noCoords && button === undefined && noWheel && key === undefined;
+    default:
+      return false;
+  }
+}
+
+/**
+ * The companion-rule predicate over the raw object. Raw values are compared
+ * by presence only — type/shape errors are the field-level decorators' job.
+ */
+function operatorCompanionsPredicate(_value: unknown, args?: ValidationArguments): boolean {
+  const raw = (args?.object ?? {}) as Record<string, unknown>;
+  return operatorCompanionsOk(
+    raw.action,
+    raw.x,
+    raw.y,
+    raw.button,
+    raw.deltaX,
+    raw.deltaY,
+    raw.key,
+    raw.text,
+  );
+}
+
+/**
+ * The shared operator-input contract (HITP Phase 1 PR 1; the navigator's
+ * control-API endpoint wires it in PR 2): ONE strict DTO discriminated by
+ * `action` with the cross-field companion rule on top — the same style as
+ * BrowserActInputDto. Every surface that accepts operator input validates
+ * against this class so the Hub relay and the navigator cannot drift.
+ *
+ * Decorator order is TC39 bottom-up: @IsOptional sits closest to each
+ * companion field so an absent value short-circuits before the shape checks,
+ * and the companion predicate sits at the TOP of the `action` stack (it runs
+ * last, after @IsString/@IsIn have accepted the action).
+ *
+ * STRICT options: unknown keys are rejected, not stripped. Coordinate bounds
+ * are the wire shape; the runtime viewport bounds stay in the navigator.
+ */
+export class OperatorInputDto extends Validator {
+  @ValidateBy({
+    name: "operatorCompanions",
+    validator: operatorCompanionsPredicate,
+    defaultMessage: OPERATOR_COMPANIONS_MESSAGE,
+  })
+  @IsIn(OPERATOR_INPUT_ACTIONS, OPERATOR_INPUT_ACTIONS_MESSAGE)
+  @IsString(OPERATOR_INPUT_ACTIONS_MESSAGE)
+  action: OperatorInputAction;
+
+  @JsonSchema({
+    description: "CSS viewport pixel x (top-left origin); required for the mouse actions and wheel",
+  })
+  @Max(MAX_OPERATOR_COORD, OPERATOR_COORD_MESSAGE)
+  @Min(0, OPERATOR_COORD_MESSAGE)
+  @IsNumber({}, OPERATOR_COORD_MESSAGE)
+  @IsOptional()
+  x?: number;
+
+  @JsonSchema({
+    description: "CSS viewport pixel y (top-left origin); required for the mouse actions and wheel",
+  })
+  @Max(MAX_OPERATOR_COORD, OPERATOR_COORD_MESSAGE)
+  @Min(0, OPERATOR_COORD_MESSAGE)
+  @IsNumber({}, OPERATOR_COORD_MESSAGE)
+  @IsOptional()
+  y?: number;
+
+  @JsonSchema({
+    description:
+      "Mouse button for mouse_down/mouse_up/click/dblclick (default left); forbidden for mouse_move/wheel/key/text",
+  })
+  @IsIn(OPERATOR_MOUSE_BUTTONS, OPERATOR_MOUSE_BUTTON_MESSAGE)
+  @IsString(OPERATOR_MOUSE_BUTTON_MESSAGE)
+  @IsOptional()
+  button?: OperatorMouseButton;
+
+  @JsonSchema({
+    description: "Horizontal wheel delta; required for wheel, forbidden otherwise",
+  })
+  @Max(MAX_OPERATOR_WHEEL_DELTA, OPERATOR_WHEEL_DELTA_MESSAGE)
+  @Min(-MAX_OPERATOR_WHEEL_DELTA, OPERATOR_WHEEL_DELTA_MESSAGE)
+  @IsNumber({}, OPERATOR_WHEEL_DELTA_MESSAGE)
+  @IsOptional()
+  deltaX?: number;
+
+  @JsonSchema({
+    description: "Vertical wheel delta; required for wheel, forbidden otherwise",
+  })
+  @Max(MAX_OPERATOR_WHEEL_DELTA, OPERATOR_WHEEL_DELTA_MESSAGE)
+  @Min(-MAX_OPERATOR_WHEEL_DELTA, OPERATOR_WHEEL_DELTA_MESSAGE)
+  @IsNumber({}, OPERATOR_WHEEL_DELTA_MESSAGE)
+  @IsOptional()
+  deltaY?: number;
+
+  @JsonSchema({
+    description: "Key name for key_down/key_up/key_press (1-64 chars, no NUL); forbidden otherwise",
+    minLength: 1,
+    maxLength: OPERATOR_KEY_MAX_LENGTH,
+    pattern: "^[^\\u0000]+$",
+  })
+  @Matches(OPERATOR_KEY_NO_NUL_RE, OPERATOR_KEY_MESSAGE)
+  @MaxLength(OPERATOR_KEY_MAX_LENGTH, OPERATOR_KEY_MESSAGE)
+  @MinLength(1, OPERATOR_KEY_MESSAGE)
+  @IsString(OPERATOR_KEY_MESSAGE)
+  @IsOptional()
+  key?: string;
+
+  @JsonSchema({
+    description: "Text to insert for insert_text (1-512 chars, no NUL); forbidden otherwise",
+    minLength: 1,
+    maxLength: OPERATOR_TEXT_MAX_LENGTH,
+    pattern: "^[^\\u0000]+$",
+  })
+  @Matches(OPERATOR_TEXT_NO_NUL_RE, OPERATOR_TEXT_MESSAGE)
+  @MaxLength(OPERATOR_TEXT_MAX_LENGTH, OPERATOR_TEXT_MESSAGE)
+  @MinLength(1, OPERATOR_TEXT_MESSAGE)
+  @IsString(OPERATOR_TEXT_MESSAGE)
+  @IsOptional()
+  text?: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+// --- live-frame (navigator POST /sessions/:id/live-frame, PR 2) -----------------
+
+/** JPEG quality bounds for a live frame (wire shape). */
+export const LIVE_FRAME_QUALITY_MIN = 20;
+export const LIVE_FRAME_QUALITY_MAX = 85;
+/**
+ * The quality applied when the request omits it (handled by the caller as
+ * `value ?? LIVE_FRAME_DEFAULT_QUALITY` — @Default is deliberately NOT used,
+ * per the AGENTS.md absent-case guidance).
+ */
+export const LIVE_FRAME_DEFAULT_QUALITY = 65;
+export const LIVE_FRAME_QUALITY_MESSAGE = `quality must be an integer between ${LIVE_FRAME_QUALITY_MIN} and ${LIVE_FRAME_QUALITY_MAX}`;
+export const LIVE_FRAME_LAST_SHA256_MESSAGE =
+  "lastSha256 must be 64 lowercase hex characters (a sha256 digest)";
+
+/**
+ * The shared live-frame request body (HITP Phase 1 PR 1; the navigator's
+ * control-API endpoint wires it in PR 2): an optional JPEG `quality`
+ * (20..85; the caller applies LIVE_FRAME_DEFAULT_QUALITY when absent) and an
+ * optional `lastSha256` (the digest of the last frame the requester already
+ * holds — an unchanged frame answers "unchanged" instead of re-sending the
+ * JPEG bytes). STRICT options: unknown keys are rejected, not stripped.
+ */
+export class LiveFrameDto extends Validator {
+  @JsonSchema({
+    description: `JPEG quality ${LIVE_FRAME_QUALITY_MIN}..${LIVE_FRAME_QUALITY_MAX}; default ${LIVE_FRAME_DEFAULT_QUALITY} when absent`,
+  })
+  @Max(LIVE_FRAME_QUALITY_MAX, LIVE_FRAME_QUALITY_MESSAGE)
+  @Min(LIVE_FRAME_QUALITY_MIN, LIVE_FRAME_QUALITY_MESSAGE)
+  @IsInt(LIVE_FRAME_QUALITY_MESSAGE)
+  @IsOptional()
+  quality?: number;
+
+  @JsonSchema({
+    description:
+      "sha256 of the last frame the requester already holds (64 lowercase hex); omit to always receive a frame",
+    pattern: "^[0-9a-f]{64}$",
+  })
+  @Matches(SHA256_HEX_RE, LIVE_FRAME_LAST_SHA256_MESSAGE)
+  @IsString(LIVE_FRAME_LAST_SHA256_MESSAGE)
+  @IsOptional()
+  lastSha256?: string;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+// --- takeover-state (navigator POST /sessions/:id/takeover-state, PR 2) --------
+
+export const TAKEOVER_STATE_ACTIVE_MESSAGE = "active must be a boolean";
+
+/**
+ * The shared takeover-state request body (HITP Phase 1 PR 1; the navigator's
+ * control-API endpoint wires it in PR 2): `active: true` suppresses recording
+ * fail-closed for the rest of the session; `active: false` releases every
+ * held key/button (stuck-input release). STRICT options: unknown keys are
+ * rejected, not stripped.
+ */
+export class TakeoverStateDto extends Validator {
+  @IsBoolean(TAKEOVER_STATE_ACTIVE_MESSAGE)
+  active: boolean;
+
+  static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+// --- binary live-frame codec (Hub relay + web console, PR 4) ---------------------
+//
+// Dependency-free (no Node APIs — this package stays browser-safe): a live
+// frame is ONE binary WebSocket frame = a fixed 12-byte big-endian header +
+// the raw JPEG bytes:
+//
+//   bytes 0..3   uint32  seq       (monotonic frame sequence)
+//   bytes 4..5   uint16  width     (CSS px)
+//   bytes 6..7   uint16  height    (CSS px)
+//   bytes 8..11  uint32  reserved  (must be 0)
+//   bytes 12..N  raw JPEG bytes
+//
+// The browser consumer parses the header via DataView and decodes
+// `createImageBitmap(new Blob([buf.slice(12)], { type: "image/jpeg" }))`.
+
+/** The fixed live-frame header size, in bytes. */
+export const LIVE_FRAME_HEADER_BYTES = 12;
+
+/** The parsed live-frame header (reserved is validated, never surfaced). */
+export interface LiveFrameHeader {
+  /** Monotonic frame sequence number (uint32). */
+  seq: number;
+  /** Frame width in CSS pixels (uint16, at least 1). */
+  width: number;
+  /** Frame height in CSS pixels (uint16, at least 1). */
+  height: number;
+}
+
+/** The decoded live frame: the header plus the raw JPEG payload. */
+export interface LiveFrame {
+  header: LiveFrameHeader;
+  /** The raw JPEG bytes (possibly empty for a header-only probe). */
+  jpeg: Uint8Array;
+}
+
+const UINT16_MAX = 0xffff;
+const UINT32_MAX = 0xffffffff;
+
+function assertUint32(value: number, field: string): void {
+  if (!Number.isInteger(value) || value < 0 || value > UINT32_MAX) {
+    throw new RangeError(`live frame ${field} must be an integer between 0 and ${UINT32_MAX}`);
+  }
+}
+
+function assertUint16Dimension(value: number, field: string): void {
+  if (!Number.isInteger(value) || value < 1 || value > UINT16_MAX) {
+    throw new RangeError(`live frame ${field} must be an integer between 1 and ${UINT16_MAX}`);
+  }
+}
+
+/**
+ * Encode one full live frame (header + JPEG) for a binary WebSocket send.
+ * Validates the header ranges (seq uint32; width/height uint16, at least 1)
+ * and always writes reserved = 0. Throws RangeError on an out-of-range
+ * header — a malformed frame must never reach the wire.
+ */
+export function encodeLiveFrame(header: LiveFrameHeader, jpeg: Uint8Array): Uint8Array {
+  assertUint32(header.seq, "seq");
+  assertUint16Dimension(header.width, "width");
+  assertUint16Dimension(header.height, "height");
+  const frame = new Uint8Array(LIVE_FRAME_HEADER_BYTES + jpeg.length);
+  const view = new DataView(frame.buffer);
+  view.setUint32(0, header.seq);
+  view.setUint16(4, header.width);
+  view.setUint16(6, header.height);
+  view.setUint32(8, 0); // reserved — must be 0
+  frame.set(jpeg, LIVE_FRAME_HEADER_BYTES);
+  return frame;
+}
+
+/**
+ * Decode and validate the 12-byte header of a live frame (header-only
+ * helper). Throws on a truncated buffer (< 12 bytes), a non-zero reserved
+ * field, or a zero width/height — a malformed frame is rejected before any
+ * JPEG byte is touched.
+ */
+export function decodeLiveFrameHeader(bytes: Uint8Array): LiveFrameHeader {
+  if (bytes.length < LIVE_FRAME_HEADER_BYTES) {
+    throw new Error(
+      `malformed live frame: expected at least ${LIVE_FRAME_HEADER_BYTES} header bytes, got ${bytes.length}`,
+    );
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const reserved = view.getUint32(8);
+  if (reserved !== 0) {
+    throw new Error(`malformed live frame: reserved header field must be 0, got ${reserved}`);
+  }
+  const header: LiveFrameHeader = {
+    seq: view.getUint32(0),
+    width: view.getUint16(4),
+    height: view.getUint16(6),
+  };
+  assertUint16Dimension(header.width, "width");
+  assertUint16Dimension(header.height, "height");
+  return header;
+}
+
+/**
+ * Decode and validate a full live frame: the header (via
+ * decodeLiveFrameHeader) plus the raw JPEG payload (every byte after the
+ * 12-byte header; possibly empty).
+ */
+export function decodeLiveFrame(bytes: Uint8Array): LiveFrame {
+  const header = decodeLiveFrameHeader(bytes);
+  return { header, jpeg: bytes.subarray(LIVE_FRAME_HEADER_BYTES) };
 }

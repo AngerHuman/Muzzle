@@ -41,7 +41,9 @@ import {
   isIngressHost,
   parseConnectAuthority,
 } from "@muzzle/protocol/egress-policy";
+import { MAX_TIMER_DELAY_MS } from "@muzzle/protocol/vocabulary";
 import { IngressConnRegistry } from "./egress/conn-registry";
+import { IngressSessionPool } from "./egress/session-pool";
 import {
   EgressIngress,
   type EgressIngressOptions,
@@ -1168,6 +1170,77 @@ describe.skipIf(!hasOpenssl)("session lifecycle: revoke, expiry, boot ids, stop"
     });
     expect(refused).toBe(true);
   }, 10_000);
+});
+
+describe("grant expiry timer: long-TTL chunked re-arm", () => {
+  test("a TTL past MAX_TIMER_DELAY_MS re-arms in capped chunks and revokes at expiry", () => {
+    // setSystemTime mocks Date.now() but not setTimeout, so the chunked
+    // re-arm is driven by patching setTimeout/clearTimeout for the duration
+    // of this synchronous test: every scheduled chunk is captured and fired
+    // manually against the (mockable) clock.
+    interface ScheduledChunk {
+      delay: number;
+      fire: () => void;
+      cleared: boolean;
+      unref: () => void;
+    }
+    const chunks: ScheduledChunk[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    globalThis.setTimeout = ((cb: () => void, delay?: number) => {
+      const chunk: ScheduledChunk = {
+        delay: delay ?? 0,
+        fire: cb,
+        cleared: false,
+        unref: () => {},
+      };
+      chunks.push(chunk);
+      return chunk as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: unknown) => {
+      (handle as ScheduledChunk).cleared = true;
+    }) as typeof clearTimeout;
+    try {
+      const pool = new IngressSessionPool({
+        revokedTombstoneMs: 60_000,
+        artifacts: null,
+        log: () => {},
+      });
+      const grantExpiresAt = Date.now() + 2 * MAX_TIMER_DELAY_MS + 60_000;
+      pool.registerSession(sessionConfig({ sessionId: "bs_long_ttl", grantExpiresAt }));
+
+      // The remaining TTL exceeds the setTimeout 2^31-1 ms overflow cap, so
+      // the first arm schedules at most MAX_TIMER_DELAY_MS ahead.
+      expect(chunks.length).toBe(1);
+      expect(chunks[0]?.delay).toBe(MAX_TIMER_DELAY_MS);
+
+      // The chunk fires (driven manually, clock unchanged): the re-arm
+      // re-checks the remaining time and schedules the next capped chunk —
+      // the session is NOT revoked early.
+      chunks[0]?.fire();
+      expect(chunks.length).toBe(2);
+      expect(chunks[1]?.delay).toBe(MAX_TIMER_DELAY_MS);
+      expect(pool.getSession("bs_long_ttl")).toBeDefined();
+
+      // Clock jumped past the grant expiry: the next chunk fire re-checks,
+      // finds no time remaining and revokes (removal + tombstone).
+      setSystemTime(new Date(grantExpiresAt + 1_000));
+      chunks[1]?.fire();
+      expect(pool.getSession("bs_long_ttl")).toBeUndefined();
+      const auth = pool.authenticateGrant({
+        sessionId: "bs_long_ttl",
+        exclaveId: EXCLAVE_ID,
+        hubBootId: HUB_BOOT_ID,
+        grantExpiresAt,
+        token: TOKEN,
+      });
+      expect(auth).toEqual({ ok: false, code: "revoked" });
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      setSystemTime();
+    }
+  });
 });
 
 describe("IngressConnRegistry (canonical iterable connection books)", () => {

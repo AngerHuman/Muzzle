@@ -3,6 +3,7 @@ import {
   isRetryableOp,
   OP_DEADLINE_BROWSER_OP,
   OP_DEADLINE_BROWSER_OPEN,
+  OP_DEADLINE_BROWSER_REQUEST_TAKEOVER,
   OP_DEADLINE_BROWSER_SCREENSHOT,
   OP_DEADLINE_DEFAULT,
   OP_DEADLINE_MATRIX,
@@ -66,6 +67,19 @@ describe("op deadline matrix", () => {
     expect(OP_DEADLINE_BROWSER_OP.clientMs).toBe(40_000);
   });
 
+  test("browser.request_takeover is Hub-local: 30s client / 25s Hub, no navigator bound", () => {
+    // HITP Phase 1 PR 3: the takeover request is a synchronous Hub-side
+    // dispatch plus one operations-row insert — no navigator I/O — so it
+    // takes the update.fetch shape, NOT the navigator-driven browser-op
+    // group, and never the accidental 10s/9s default.
+    expect(opClientDeadlineMs("browser.request_takeover")).toBe(30_000);
+    expect(opHubDeadlineMs("browser.request_takeover")).toBe(25_000);
+    expect(opDeadlineSpec("browser.request_takeover").navigatorMs).toBeUndefined();
+    expect(OP_DEADLINE_BROWSER_REQUEST_TAKEOVER).toEqual({ clientMs: 30_000, hubMs: 25_000 });
+    expect(opDeadlineSpec("browser.request_takeover")).not.toEqual(OP_DEADLINE_BROWSER_OP);
+    expect(opDeadlineSpec("browser.request_takeover")).not.toEqual(OP_DEADLINE_DEFAULT);
+  });
+
   test("update.fetch is 30s client / 25s Hub with no navigator bound", () => {
     expect(opClientDeadlineMs("update.fetch")).toBe(30_000);
     expect(opHubDeadlineMs("update.fetch")).toBe(25_000);
@@ -110,19 +124,28 @@ describe("op deadline matrix", () => {
   });
 
   test("the browser-op group is derived from the catalog (SSOT-15)", () => {
-    // Every browser.* method except the two with explicit specs (open,
-    // screenshot) takes the shared browser-op group — derived from
-    // OPS_METHOD_NAMES, so a newly cataloged browser method cannot silently
-    // fall back to the default group.
+    // Every browser.* method except the ones with explicit specs (open,
+    // screenshot and the Hub-local request_takeover) takes the shared
+    // browser-op group — derived from OPS_METHOD_NAMES, so a newly cataloged
+    // browser method cannot silently fall back to the default group.
     const browserMethods = OPS_METHOD_NAMES.filter((name) => name.startsWith("browser."));
     expect(browserMethods.length).toBeGreaterThan(2);
     for (const method of browserMethods) {
-      if (method === "browser.open" || method === "browser.screenshot") continue;
+      if (
+        method === "browser.open" ||
+        method === "browser.screenshot" ||
+        method === "browser.request_takeover"
+      ) {
+        continue;
+      }
       expect(opDeadlineSpec(method)).toEqual(OP_DEADLINE_BROWSER_OP);
     }
-    // The two explicit specs stay separate from the group.
+    // The explicit specs stay separate from the group.
     expect(opDeadlineSpec("browser.open")).toEqual(OP_DEADLINE_BROWSER_OPEN);
     expect(opDeadlineSpec("browser.screenshot")).toEqual(OP_DEADLINE_BROWSER_SCREENSHOT);
+    expect(opDeadlineSpec("browser.request_takeover")).toEqual(
+      OP_DEADLINE_BROWSER_REQUEST_TAKEOVER,
+    );
     expect(opDeadlineSpec("browser.open")).not.toEqual(OP_DEADLINE_BROWSER_OP);
   });
 });
@@ -139,6 +162,7 @@ describe("isRetryableOp", () => {
       "browser.downloads",
       "browser.profiles.list",
       "browser.close",
+      "browser.request_takeover",
       "operations.get",
       "operations.wait",
     ]) {
@@ -183,6 +207,7 @@ describe("isRetryableOp", () => {
       "browser.downloads",
       "browser.profiles.list",
       "browser.close",
+      "browser.request_takeover",
       "operations.get",
       "operations.wait",
     ] as const;

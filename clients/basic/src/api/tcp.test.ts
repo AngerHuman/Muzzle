@@ -2638,6 +2638,50 @@ describe("browser op result DTO guards (malformed vs version-skew)", () => {
     );
     await expect(inUse).rejects.toThrow("muzzle: profile_in_use");
   });
+
+  test("screenshotUnchanged: false is omitted from navigate/reload/act results", async () => {
+    const { session, api } = apiWithOps(["browser.navigate", "browser.reload", "browser.act"]);
+    // false is the dedup marker's off state — only `true` rides into the
+    // public result; a non-boolean still fails closed.
+    const navigated = api.browserNavigate("sess-1", "https://x.test/");
+    answerResult(session, { url: "https://x.test/", title: "T", screenshotUnchanged: false });
+    await expect(navigated).resolves.toEqual({ url: "https://x.test/", title: "T" });
+
+    const reloaded = api.browserReload("sess-1");
+    answerResult(session, { url: "https://x.test/", title: "T", screenshotUnchanged: false });
+    await expect(reloaded).resolves.toEqual({ url: "https://x.test/", title: "T" });
+
+    const acted = api.browserAct("sess-1", { action: "click", ref: "e1" });
+    answerResult(session, { ok: true, screenshotUnchanged: false });
+    await expect(acted).resolves.toEqual({ ok: true });
+
+    const bad = api.browserNavigate("sess-1", "https://x.test/");
+    answerResult(session, { url: "https://x.test/", title: "T", screenshotUnchanged: "yes" });
+    await expect(bad).rejects.toThrow("muzzle: browser.navigate returned a malformed result");
+  });
+
+  test("multi-invalid results keep the leading-field error precedence", async () => {
+    const { session, api } = apiWithOps(["browser.navigate", "browser.act"]);
+    // url/ok are declared BEFORE the tail capture fields; with abortEarly the
+    // first field's issue wins, so a bad leading field masks a bad download
+    // descriptor — the generic op wording, not the descriptor wording.
+    const badNavigate = api.browserNavigate("sess-1", "https://x.test/");
+    answerResult(session, { url: 42, title: "T", download: {} });
+    await expect(badNavigate).rejects.toThrow(
+      "muzzle: browser.navigate returned a malformed result",
+    );
+
+    const badAct = api.browserAct("sess-1", { action: "click", ref: "e1" });
+    answerResult(session, { ok: "yes", download: {} });
+    await expect(badAct).rejects.toThrow("muzzle: browser.act returned a malformed result");
+
+    // Well-formed leading fields let the descriptor wording through.
+    const badDownload = api.browserNavigate("sess-1", "https://x.test/");
+    answerResult(session, { url: "https://x.test/", title: "T", download: {} });
+    await expect(badDownload).rejects.toThrow(
+      "muzzle: browser.navigate returned a malformed download descriptor",
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -4056,5 +4100,113 @@ describe("TcpApi operations plane (0.10.0 PR 1)", () => {
     expect(session.hasCapability("operations.v1")).toBe(true);
     expect(session.hasCapability("operations.get")).toBe(true);
     expect(session.hasCapability("browser.open")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HITP Phase 1 PR 3 — browser.request_takeover over the TCP transport: the
+// mixed-version guard (hub_upgrade_required), the op shape (params +
+// per-call idempotencyKey) and the result reader's fail-closed validation.
+// ---------------------------------------------------------------------------
+
+describe("TcpApi browserRequestTakeover (HITP PR 3)", () => {
+  const TAKEOVER_OPERATION_ID = `op_${"a".repeat(48)}`;
+
+  function apiWithTakeoverSupport() {
+    const session = new FakeExclaveSession();
+    session.advertisedCapabilities = [
+      ...session.advertisedCapabilities,
+      "browser.open",
+      "browser.request_takeover",
+    ];
+    const api = new TcpApi(CONFIG, session);
+    return { session, api };
+  }
+
+  function answerResult(session: FakeExclaveSession, result: Record<string, unknown>): void {
+    const op = session.lastOp();
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result }));
+  }
+
+  const WAITING_RESULT = {
+    status: "waiting_human",
+    operationId: TAKEOVER_OPERATION_ID,
+    expiresAt: "2026-12-12T00:01:00.000Z",
+    sessionId: "sess-1",
+  } as const;
+
+  test("sends the op with sessionId/reason and a fresh takeover idempotencyKey", async () => {
+    const { session, api } = apiWithTakeoverSupport();
+    const pending = api.browserRequestTakeover("sess-1", "please solve the captcha");
+    const op = session.lastOp();
+    expect(op.method).toBe("browser.request_takeover");
+    expect(op.params).toEqual({ sessionId: "sess-1", reason: "please solve the captcha" });
+    expect(op.idempotencyKey).toMatch(/^takeover_/);
+
+    answerResult(session, WAITING_RESULT);
+    await expect(pending).resolves.toEqual(WAITING_RESULT);
+  });
+
+  test("omits the reason param when none is given", async () => {
+    const { session, api } = apiWithTakeoverSupport();
+    const pending = api.browserRequestTakeover("sess-1");
+    expect(session.lastOp().params).toEqual({ sessionId: "sess-1" });
+    answerResult(session, WAITING_RESULT);
+    await expect(pending).resolves.toEqual(WAITING_RESULT);
+  });
+
+  test("rejects a malformed waiting result with the browser wording", async () => {
+    const { session, api } = apiWithTakeoverSupport();
+    for (const result of [
+      { ...WAITING_RESULT, expiresAt: 42 },
+      { ...WAITING_RESULT, operationId: "op_short" },
+      { ...WAITING_RESULT, status: "ready" },
+      { status: "waiting_human", operationId: TAKEOVER_OPERATION_ID },
+    ]) {
+      const pending = api.browserRequestTakeover("sess-1");
+      answerResult(session, result);
+      await expect(pending).rejects.toThrow(
+        "muzzle: browser.request_takeover returned a malformed result",
+      );
+    }
+  });
+
+  test("fails fast with hub_upgrade_required when the Hub predates the takeover op", async () => {
+    const session = new FakeExclaveSession();
+    // A Hub with the browser feature but no browser.request_takeover.
+    session.advertisedCapabilities = [...session.advertisedCapabilities, "browser.open"];
+    const api = new TcpApi(CONFIG, session);
+
+    await expect(api.browserRequestTakeover("sess-1")).rejects.toThrow(
+      "muzzle: hub_upgrade_required",
+    );
+    await expect(api.browserRequestTakeover("sess-1")).rejects.toThrow("upgrade the Hub first");
+    // Fail fast: no round-trip was made.
+    expect(session.sentOps).toHaveLength(0);
+  });
+
+  test("fails fast with hub_upgrade_required when operations.v1 is missing", async () => {
+    const session = new FakeExclaveSession();
+    session.advertisedCapabilities = [
+      "browser.open",
+      "browser.request_takeover",
+      // operations.v1 deliberately absent.
+    ];
+    const api = new TcpApi(CONFIG, session);
+
+    await expect(api.browserRequestTakeover("sess-1")).rejects.toThrow(
+      "muzzle: hub_upgrade_required",
+    );
+    expect(session.sentOps).toHaveLength(0);
+  });
+
+  test("a Hub without the browser feature keeps the typed unsupported-method deny", async () => {
+    const session = new FakeExclaveSession();
+    // No browser.* capability at all: the transport's own method gate answers.
+    const api = new TcpApi(CONFIG, session);
+    await expect(api.browserRequestTakeover("sess-1")).rejects.toBeInstanceOf(
+      ApiUnsupportedMethodError,
+    );
+    expect(session.sentOps).toHaveLength(0);
   });
 });

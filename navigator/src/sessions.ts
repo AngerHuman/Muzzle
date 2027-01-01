@@ -7,6 +7,7 @@ import {
   type BrowserProfileStatus,
   type BrowserSnapshotMode,
   MAX_DRAG_STEPS,
+  type NavigatorErrorCode,
 } from "@muzzle/protocol/browser-dto";
 import {
   type DownloadArtifactDescriptor,
@@ -44,7 +45,16 @@ import {
   type EditableStash,
   editableContentOp,
 } from "./editable-content";
-import { isBrowserChromeShortcut, isNativePickerInputType } from "./native-ui";
+import {
+  gateMouseClick,
+  gateMouseDown,
+  gateMouseMove,
+  gateMouseUp,
+  heldModifierSpellings,
+  type InputGateState,
+  isShortcutDenied,
+} from "./input-gate";
+import { isNativePickerInputType } from "./native-ui";
 import {
   type RevealScanRequest,
   type RevealScanResult,
@@ -471,7 +481,7 @@ export function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
   timeoutMessage: string,
-  timeoutCode?: string,
+  timeoutCode?: NavigatorErrorCode,
   onTimeout?: () => void,
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -650,7 +660,7 @@ export class UnknownSessionError extends Error {
 export class NavigatorError extends Error {
   constructor(
     message: string,
-    readonly code?: string,
+    readonly code?: NavigatorErrorCode,
   ) {
     super(message);
     this.name = "NavigatorError";
@@ -847,6 +857,15 @@ export interface Session {
    * (createDownloadsDir). Removed at teardown like the video dir.
    */
   downloadsDir: string | null;
+  /**
+   * HITP Phase 1: the shared low-level input gate state — every currently-held
+   * key and mouse button, tracked so a stateful combo (key_down("Control")
+   * then key_down("w")) is refused like the atomic press combo and stuck
+   * inputs can be lifted (releaseHeldInput). Initialized at session open;
+   * dies with the session. The browser_act raw mouse paths (click_at/drag)
+   * dispatch through the same gate helpers.
+   */
+  inputGate: InputGateState;
 }
 
 /**
@@ -1511,39 +1530,6 @@ export interface SnapshotResult {
    * mode (the wire default "full" when omitted).
    */
   modeEffective?: BrowserSnapshotMode;
-}
-
-/**
- * The aria-capture root selector (ticket T19): "body" for HTML documents
- * that have a body, ":root" for non-HTML/bodiless documents (raw SVG/XML),
- * where a "body" locator matches nothing and the capture fails opaquely.
- * Falls back to "body" when the document shape cannot be read — the
- * battle-tested default. The read is bounded and never taints the session.
- */
-export async function snapshotRootSelector(page: Page): Promise<string> {
-  try {
-    const selector = await withTimeout(
-      page.evaluate(() => {
-        // In-page function: read `document` off globalThis (the navigator
-        // compiles without the DOM lib — same pattern as challenge.ts).
-        const g = globalThis as unknown as {
-          document?: {
-            documentElement?: { tagName?: string } | null;
-            body?: unknown;
-          };
-        };
-        const doc = g.document;
-        const tag = (doc?.documentElement?.tagName ?? "").toLowerCase();
-        return tag === "html" && doc?.body != null ? "body" : ":root";
-      }),
-      PAGE_META_TIMEOUT_MS,
-      "snapshot root read timed out",
-      "snapshot_timeout",
-    );
-    return selector === ":root" ? ":root" : "body";
-  } catch {
-    return "body";
-  }
 }
 
 /**
@@ -2266,8 +2252,8 @@ function actTargetUnresolvableMessage(action: string): string {
  * act_timeout / codeless failure.
  */
 export interface ActRunCodes {
-  timeoutCode?: string;
-  failureCode?: string;
+  timeoutCode?: NavigatorErrorCode;
+  failureCode?: NavigatorErrorCode;
 }
 
 /**
@@ -2714,8 +2700,11 @@ export async function executeActAction(
       // input dispatch for the full 30 s action timeout. Refuse them
       // FAST with a structured code instead — fail-closed for the
       // page-confinement invariant (a refused shortcut can never open
-      // or close a tab/window or focus the address bar).
-      if (isBrowserChromeShortcut(key)) {
+      // or close a tab/window or focus the address bar). The check runs
+      // through the shared input gate (HITP Phase 1): the held-modifier
+      // composition refuses a stateful combo exactly like the atomic
+      // one (with no held modifiers the two are identical).
+      if (isShortcutDenied(heldModifierSpellings(session.inputGate), key)) {
         throw new NavigatorError(
           "key targets native browser UI (tab/window management, tab switching, zoom or chrome focus); browser-chrome shortcuts are unsupported",
           "act_native_shortcut",
@@ -2761,8 +2750,10 @@ export async function executeActAction(
       }
       // page.mouse.click takes viewport coordinates and has no per-call
       // timeout option; the shared `run` wrapper bounds it with
-      // ACT_TIMEOUT_MS + the backstop taint like every other action.
-      await run("click_at", () => session.page.mouse.click(x, y));
+      // ACT_TIMEOUT_MS + the backstop taint like every other action. The
+      // dispatch runs through the shared input gate (HITP Phase 1) — with no
+      // button argument it is byte-identical to the direct call.
+      await run("click_at", () => gateMouseClick(session, x, y));
       return false;
     }
     case "drag": {
@@ -2835,14 +2826,17 @@ export async function executeActAction(
       } else if (to.x !== undefined || to.y !== undefined) {
         throw new NavigatorError("drag to endpoint takes exactly one of ref or x+y");
       }
-      // --- The raw page.mouse sequence. Camoucat humanizes mouse.move
-      // driver-side; Locator.dragTo / dispatchEvent are deliberately NOT
-      // used (they would bypass the humanized input channel). ---
+      // --- The raw page.mouse sequence, dispatched through the shared input
+      // gate (HITP Phase 1) so held buttons are tracked for stuck-input
+      // release. Camoucat humanizes mouse.move driver-side; Locator.dragTo /
+      // dispatchEvent are deliberately NOT used (they would bypass the
+      // humanized input channel). The gate helpers dispatch byte-identically
+      // to the direct calls they replace. ---
       await run(
         "drag",
         async () => {
-          await page.mouse.move(fromPoint.x, fromPoint.y);
-          await page.mouse.down();
+          await gateMouseMove(session, fromPoint.x, fromPoint.y);
+          await gateMouseDown(session);
           try {
             let toPoint = toCoords;
             if (toPoint === null) {
@@ -2867,10 +2861,10 @@ export async function executeActAction(
                 "drag destination is outside the viewport; the drag source was already pressed and released — take a fresh snapshot before retrying",
               );
             }
-            await page.mouse.move(toPoint.x, toPoint.y, { steps });
+            await gateMouseMove(session, toPoint.x, toPoint.y, { steps });
           } finally {
             // Always release the button — best-effort, never masks the outcome.
-            await page.mouse.up().catch(() => {});
+            await gateMouseUp(session).catch(() => {});
           }
         },
         undefined,
@@ -3923,6 +3917,26 @@ export interface ScreenshotResult {
 }
 
 /**
+ * HITP Phase 1 PR 2: the live-frame capture answer (POST
+ * /sessions/:id/live-frame). Three shapes, discriminated by `kind`:
+ * - "frame": a NEW JPEG capture — the raw bytes plus their sha256 and the
+ *   CSS-pixel dimensions (parsed from the capture itself; scale:"css"
+ *   makes one JPEG pixel equal one CSS pixel at any DPR).
+ * - "unchanged": the capture's sha256 matched the requester's lastSha256 —
+ *   metadata only, ZERO pixel bytes leave the process.
+ * - "suppressed": the disclosure protection refused the capture
+ *   (screenshot_blocked_sensitive / screenshot_unmaskable) — the error is
+ *   NOT propagated to the caller and NO pixels are returned, only the
+ *   reason.
+ * Pixel bytes never appear in logs; only this metadata crosses the
+ * control API.
+ */
+export type LiveFrameResult =
+  | { kind: "frame"; jpeg: Buffer; sha256: string; width: number; height: number }
+  | { kind: "unchanged"; sha256: string; width: number; height: number }
+  | { kind: "suppressed"; reason: "sensitive" | "unmaskable" };
+
+/**
  * The artifact-mode screenshot answer: a descriptor with metadata ONLY
  * (never bytes/base64). The Hub passes it through in the op result for
  * clients that advertised `browser_direct_media_v1`; the exclave then
@@ -4002,10 +4016,10 @@ function frameOrigin(url: string, mainOrigin: string): string | null {
 interface RevealScanGate {
   /** Error thrown when the scan cannot run or finds a reveal (fail-closed). */
   blockedMessage: string;
-  blockedCode: string;
+  blockedCode: NavigatorErrorCode;
   /** Error thrown when one frame's scan evaluation exceeds timeoutMs. */
   timeoutMessage: string;
-  timeoutCode: string;
+  timeoutCode: NavigatorErrorCode;
 }
 
 const SCREENSHOT_REVEAL_GATE: RevealScanGate = {

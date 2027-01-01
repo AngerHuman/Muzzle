@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { codeOf, entryOf } from "../test/test-helpers";
 import {
   type Bye,
   decodeFrame,
@@ -16,7 +17,6 @@ import {
   WireError,
   type WireMessage,
 } from "./index";
-import { codeOf, entryOf } from "./test-helpers";
 
 const byeEntry = entryOf(MESSAGE_TYPE.BYE);
 const drainAckEntry = entryOf(MESSAGE_TYPE.DRAIN_ACK);

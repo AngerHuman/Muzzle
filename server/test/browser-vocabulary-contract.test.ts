@@ -3,10 +3,12 @@ import {
   BROWSER_CHALLENGE_KINDS,
   BROWSER_FILL_STATUSES,
   BROWSER_PROFILE_STATUSES,
+  NAVIGATOR_ERROR_CODES,
 } from "@muzzle/protocol/browser-dto";
 import {
   BROWSER_ERROR_MESSAGES,
   BrowserServiceError,
+  lookupNavigatorHubCode,
   NAVIGATOR_ERROR_CODE_MAP,
 } from "../src/features/browser/error-catalog";
 import { NavigatorError } from "../src/features/browser/navigator-client";
@@ -42,6 +44,31 @@ describe("browser error-code vocabulary (SSOT-08)", () => {
     for (const [navigatorCode, hubCode] of Object.entries(NAVIGATOR_ERROR_CODE_MAP)) {
       expect(Object.keys(BROWSER_ERROR_MESSAGES)).toContain(hubCode);
       expect(typeof navigatorCode).toBe("string");
+    }
+  });
+
+  test("the mapping table is exhaustive over the protocol vocabulary (both directions)", () => {
+    // CR22-01: NAVIGATOR_ERROR_CODE_MAP is typed Record<NavigatorErrorCode, ...>
+    // so this holds at compile time; the runtime check pins it against drift.
+    // Sorted-array equality proves both directions: every protocol vocabulary
+    // code is classified in the map, and every map key is a vocabulary member.
+    const mapKeys = Object.keys(NAVIGATOR_ERROR_CODE_MAP).sort();
+    const vocab = [...NAVIGATOR_ERROR_CODES].sort();
+    expect(mapKeys).toEqual(vocab);
+  });
+
+  test("the previously unmapped session/grant codes are explicitly classified", () => {
+    // CR22-01: these navigator codes had no NAVIGATOR_ERROR_CODE_MAP entry and
+    // silently flattened to navigator_error; they now keep that behavior via an
+    // explicit entry so a future Hub code requires a conscious decision.
+    for (const code of [
+      "profile_flush_timeout",
+      "grant_expired",
+      "ingress_not_configured",
+    ] as const) {
+      expect(NAVIGATOR_ERROR_CODE_MAP[code]).toBe("navigator_error");
+      const mapped = asBrowserServiceError(new NavigatorError("raw", 500, code));
+      expect(mapped.code).toBe("navigator_error");
     }
   });
 
@@ -87,12 +114,49 @@ describe("browser error-code vocabulary (SSOT-08)", () => {
     }
   });
 
+  test("shortcut_blocked (HITP PR 2 operator-input refusal) is classified with its own catalog text", () => {
+    // The navigator's operator-input endpoint answers 422 shortcut_blocked
+    // when the shared input gate refuses a browser-chrome combo; the Hub
+    // mapping keeps that structured meaning (never flattens to
+    // navigator_error) and answers the single owned catalog text.
+    expect(NAVIGATOR_ERROR_CODES).toContain("shortcut_blocked");
+    expect(NAVIGATOR_ERROR_CODE_MAP.shortcut_blocked).toBe("shortcut_blocked");
+    expect(Object.keys(BROWSER_ERROR_MESSAGES)).toContain("shortcut_blocked");
+    const mapped = asBrowserServiceError(new NavigatorError("raw", 422, "shortcut_blocked"));
+    expect(mapped.code).toBe("shortcut_blocked");
+    expect(mapped.message).toBe(BROWSER_ERROR_MESSAGES.shortcut_blocked);
+    expect(mapped.message).not.toContain("raw");
+  });
+
   test("unmapped navigator codes and foreign errors fail closed to navigator_error", () => {
     expect(asBrowserServiceError(new NavigatorError("raw", 500, "some_unknown_code")).code).toBe(
       "navigator_error",
     );
     expect(asBrowserServiceError(new Error("boom")).code).toBe("navigator_error");
     expect(asBrowserServiceError("nope").code).toBe("navigator_error");
+  });
+
+  test("inherited-property names fail closed instead of returning prototype values (CR22-01 follow-up)", () => {
+    // The wire supplies arbitrary record.error strings; a plain object index
+    // returns Object.prototype members for these names instead of undefined,
+    // which produced an object-valued code and an empty message rather than
+    // failing closed to navigator_error.
+    for (const code of ["__proto__", "constructor", "toString", "hasOwnProperty", "valueOf"]) {
+      expect(lookupNavigatorHubCode(code)).toBeUndefined();
+      const mapped = asBrowserServiceError(new NavigatorError("raw", 500, code));
+      expect(mapped.code).toBe("navigator_error");
+      expect(mapped.message).toBe(BROWSER_ERROR_MESSAGES.navigator_error);
+    }
+    // Ordinary Hub-side transport codes keep failing closed too.
+    for (const code of ["aborted", "http_500", "insecure_transport"]) {
+      expect(lookupNavigatorHubCode(code)).toBeUndefined();
+      expect(asBrowserServiceError(new NavigatorError("raw", 500, code)).code).toBe(
+        "navigator_error",
+      );
+    }
+    // Vocabulary members still resolve to their mapped Hub codes.
+    expect(lookupNavigatorHubCode("timeout")).toBe("navigator_timeout");
+    expect(lookupNavigatorHubCode("unknown_session")).toBe("session_not_found");
   });
 
   test("a BrowserServiceError passes through untouched", () => {

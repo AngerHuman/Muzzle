@@ -30,7 +30,10 @@
  * TYPES_ONLY entries are erased at compile time (`export type` only), so no
  * test can ever load them; `server/test/coverage-manifest.test.ts` side-effect
  * imports the declaration-only modules that CAN be loaded, keeping the
- * exemption list minimal.
+ * exemption list minimal. `*.d.ts` declaration files (e.g. the
+ * `core/sql/*.sql.d.ts` shims for `.sql` text imports) are excluded from the
+ * walk entirely: they are compile-time erased and never loaded at runtime, so
+ * no lcov `SF` record can ever exist for them and no test can produce one.
  */
 
 import { readdirSync, readFileSync } from "node:fs";
@@ -100,11 +103,14 @@ function walk(root: string): string[] {
     } else if (
       entry.isFile() &&
       /\.(ts|tsx)$/.test(entry.name) &&
+      !entry.name.endsWith(".d.ts") &&
       !entry.name.endsWith(".test.ts") &&
       !entry.name.endsWith(".test.tsx")
     ) {
       // TypeScript product files only: styles, fonts, images and HTML
-      // (web/src) can never carry an lcov SF record.
+      // (web/src) can never carry an lcov SF record. Declaration files
+      // (*.d.ts) are compile-time erased and never loaded at runtime, so
+      // they are excluded here rather than exempted per file.
       files.push(path);
     }
   }

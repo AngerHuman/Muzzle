@@ -15,17 +15,18 @@
  *   launcher-failure path.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import vm from "node:vm";
 import type { Browser, BrowserContext, Download, Page } from "playwright-core";
 import { errors as playwrightErrors } from "playwright-core";
+import { makeHostOpHandle, substituteFakeOpHandles } from "../test/fake-browser";
+import { createSessionFixture, type SessionFixture } from "../test/harness";
+import { createTempDir, removeTempDir } from "../test/temp";
 import { ArtifactStore } from "./artifact-store";
 import type { SnapshotPrepRequest, SnapshotPrepResult } from "./editable-content";
-import { EgressIngress } from "./egress-ingress";
-import { makeHostOpHandle, substituteFakeOpHandles } from "./fake-browser";
+import type { EgressIngress } from "./egress-ingress";
 import { ProfileStore } from "./profile-store";
 import { SessionService } from "./session-service";
 import {
@@ -41,11 +42,12 @@ import {
 import { compactSnapshot } from "./snapshot-compact";
 
 // ---------------------------------------------------------------------------
-// SessionService wiring (ticket 6f274): the stateful session operations are
-// bound instance properties of a constructor-injected SessionService. The
-// file-wide default service carries the live ingress + artifact store;
-// tests that need a different store re-point the shared bindings via
-// useService() (a fresh service owns a fresh set of registries).
+// SessionService wiring: the stateful session operations are bound instance
+// properties of a constructor-injected SessionService. The file-wide default
+// service, the ingress and the TLS material come from the shared session
+// harness (navigator/test/harness.ts); tests that need a different store
+// re-point the shared bindings via useService() (a fresh service owns a
+// fresh set of registries).
 // ---------------------------------------------------------------------------
 
 let defaultService: SessionService;
@@ -79,58 +81,31 @@ function useService(next: SessionService): void {
   } = next);
 }
 
-const hasOpenssl = Bun.which("openssl") !== null;
-
 const TOKEN = "a".repeat(64);
 const BOOT_ID = "123e4567-e89b-42d3-a456-426614174000";
 
-let dir: string;
+let fixture: SessionFixture;
 let ingress: EgressIngress;
 let artifactStore: ArtifactStore;
 /** The artifact store's structured log lines (metadata only) for assertions. */
 const storeLogs: Record<string, unknown>[] = [];
+let openInput: SessionFixture["openInput"];
 
 beforeAll(async () => {
-  if (!hasOpenssl) throw new Error("openssl is required for these tests");
-  dir = mkdtempSync(join(tmpdir(), "muzzle-navigator-open-"));
-  const result = Bun.spawnSync({
-    cmd: [
-      "openssl",
-      "req",
-      "-x509",
-      "-newkey",
-      "rsa:2048",
-      "-keyout",
-      "ingress.key",
-      "-out",
-      "ingress.crt",
-      "-days",
-      "1",
-      "-nodes",
-      "-subj",
-      "/CN=localhost",
-    ],
-    cwd: dir,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  if (result.exitCode !== 0) {
-    throw new Error(`openssl failed: ${result.stderr.toString()}`);
-  }
-  ingress = new EgressIngress({
-    host: "127.0.0.1",
-    port: 0,
-    tlsKeyPath: join(dir, "ingress.key"),
-    tlsCertPath: join(dir, "ingress.crt"),
-  });
-  await ingress.start();
   artifactStore = new ArtifactStore({ log: (fields) => storeLogs.push(fields) });
-  ingress.setArtifacts(artifactStore);
-  defaultService = new SessionService({
-    egressIngress: ingress,
+  fixture = await createSessionFixture({
     artifactStore,
-    profileStore: null,
+    setIngressArtifacts: true,
+    openInputDefaults: {
+      sessionId: "bs_open-test-1",
+      exclaveId: "ex_open-test-1",
+      token: TOKEN,
+      hubBootId: BOOT_ID,
+    },
   });
+  ingress = fixture.ingress;
+  defaultService = fixture.service;
+  openInput = fixture.openInput;
   useService(defaultService);
 });
 
@@ -141,8 +116,7 @@ afterEach(async () => {
 
 afterAll(async () => {
   artifactStore.wipeAll();
-  await ingress.stop().catch(() => {});
-  rmSync(dir, { recursive: true, force: true });
+  await fixture.dispose();
 });
 
 // ---------------------------------------------------------------------------
@@ -174,7 +148,7 @@ interface FakeBrowserOptions {
   /** Observe the selector of every page.locator(...) call (the capture root). */
   onPageLocator?: (selector: string) => void;
   /**
-   * 0.9.21 diff tests: a mutable page URL (simulates an SPA route change
+   * Diff tests: a mutable page URL (simulates an SPA route change
    * without a navigate) and a goto stub for the navigate path.
    */
   pageUrl?: () => string;
@@ -193,7 +167,7 @@ interface FakeBrowserOptions {
 function defaultFrameEvaluate(_fn: (arg: unknown) => unknown, arg: unknown): Promise<unknown> {
   const request = arg as { op?: string; isMainFrame?: boolean } | undefined;
   if (request !== undefined && typeof request === "object" && !("op" in request)) {
-    // 0.10.4 T19a reveal scan: the request is an object WITHOUT an op field
+    // Reveal scan: the request is an object WITHOUT an op field
     // (it carries no passwords — only the optional includePasswordInputs
     // flag). A clean page extracts no candidates.
     return Promise.resolve({ candidates: [], truncated: false });
@@ -247,7 +221,7 @@ function preppedEditableResult(tier: "clear" | "hide", isMainFrame: boolean): Sn
 function makeFakeBrowser(controls: FakeBrowserControls, options: FakeBrowserOptions = {}): Browser {
   const evaluateImpl = options.frameEvaluate ?? defaultFrameEvaluate;
   const frame = {
-    // 0.10.4 T19a: a request can carry a driver JSHandle (the phase-1
+    // A request can carry a driver JSHandle (the phase-1
     // result held for the phase-4 restore) — Playwright passes handle args
     // BY REFERENCE, so substitute the wrapped result before dispatch.
     evaluate: async (fn: (arg: unknown) => unknown, arg: unknown) =>
@@ -261,7 +235,7 @@ function makeFakeBrowser(controls: FakeBrowserControls, options: FakeBrowserOpti
   };
   const page = {
     frames: () => [frame],
-    // 0.9.21: the fused prep phase identity-compares frame === page.mainFrame()
+    // The fused prep phase identity-compares frame === page.mainFrame()
     // to set isMainFrame — must return the SAME object identity frames() lists.
     mainFrame: () => frame,
     locator: (selector: string) => {
@@ -275,7 +249,7 @@ function makeFakeBrowser(controls: FakeBrowserControls, options: FakeBrowserOpti
     setViewportSize: async () => {},
     url: () => (options.pageUrl !== undefined ? options.pageUrl() : "https://example.com/"),
     title: async () => "Fake",
-    // 0.9.21 diff tests: a no-op goto so the navigate path can run.
+    // Diff tests: a no-op goto so the navigate path can run.
     goto: async () => null,
   } as unknown as Page;
   const context = {
@@ -290,17 +264,6 @@ function makeFakeBrowser(controls: FakeBrowserControls, options: FakeBrowserOpti
       controls.browserClosed = true;
     },
   } as unknown as Browser;
-}
-
-function openInput(overrides: Record<string, unknown> = {}) {
-  return {
-    sessionId: "bs_open-test-1",
-    exclaveId: "ex_open-test-1",
-    token: TOKEN,
-    grantExpiresAt: Date.now() + 60_000,
-    hubBootId: BOOT_ID,
-    ...overrides,
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -356,7 +319,7 @@ describe("per-result size budget", () => {
   });
 
   test("T2: a CJK-heavy snapshot is measured in UTF-8 BYTES, not UTF-16 code units", async () => {
-    // 0.7.14 finding: JSON.stringify(raw).length counts UTF-16 code units,
+    // JSON.stringify(raw).length counts UTF-16 code units,
     // so a non-ASCII snapshot passed the navigator check while its UTF-8
     // encoding blew the 128 KiB wire cap and hard-closed the tunnel. CJK
     // chars are 1 code unit but 3 UTF-8 bytes — built from code points to
@@ -522,7 +485,7 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
     // post-capture, plus a fill-capable page so a password gets injected.
     let scans = 0;
     const frame = {
-      // 0.10.4 T19a wire format: pre-capture scan clean, post-capture scan
+      // Wire format: pre-capture scan clean, post-capture scan
       // returns a candidate carrying the filled password.
       evaluate: async () =>
         scans++ > 0
@@ -605,7 +568,7 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
     // pre-existing artifact must remain untouched.
     let scans = 0;
     const frame = {
-      // 0.10.4 T19a wire format: pre-capture scan clean, post-capture scan
+      // Wire format: pre-capture scan clean, post-capture scan
       // returns a candidate carrying the filled password.
       evaluate: async () =>
         scans++ > 0
@@ -698,7 +661,7 @@ describe("screenshotArtifact (Phase 0 binary streaming)", () => {
     // nothing may enter the artifact store or its log.
     let captures = 0;
     const frame = {
-      // 0.10.4 T19a wire format: the extraction returns candidates; the
+      // Wire format: the extraction returns candidates; the
       // navigator process matches them (this canned frame "reveals" the
       // password in a candidate).
       evaluate: async () => ({ candidates: ["leaked hunter2-e2e"], truncated: false }),
@@ -1054,7 +1017,7 @@ describe("closeSession(saveProfile) racing killAll and a duplicate close", () =>
   let store: ProfileStore;
 
   beforeEach(() => {
-    profilesDir = mkdtempSync(join(tmpdir(), "muzzle-navigator-open-profiles-"));
+    profilesDir = createTempDir("muzzle-navigator-open-profiles-");
     store = new ProfileStore({
       rootDir: profilesDir,
       browserVersion: "test-browser-1",
@@ -1076,7 +1039,7 @@ describe("closeSession(saveProfile) racing killAll and a duplicate close", () =>
     useService(defaultService);
     setProfileFlushGraceMsForTest(null);
     setProfilePostUnloadSettleMsForTest(null);
-    rmSync(profilesDir, { recursive: true, force: true });
+    removeTempDir(profilesDir);
   });
 
   /** Counting wrapper around the real store commit (commit is async since 0.10.9 T31). */
@@ -1356,7 +1319,7 @@ describe("snapshot editable-content handling", () => {
             const request = arg as AnyFrameOpRequest;
             ops.push(request.op);
             if (request.op === "prep") {
-              // 0.9.21 fused prep: one non-empty editable region, cleared by
+              // Fused prep: one non-empty editable region, cleared by
               // the prep itself (main frame reports the "body" capture root).
               return preppedEditableResult(request.tier ?? "clear", request.isMainFrame === true);
             }
@@ -1663,7 +1626,7 @@ describe("snapshot editable-content frame classification", () => {
     const built = frames.map((spec) => ({
       spec,
       frame: {
-        // 0.10.4 T19a: handle-carrying requests pass the wrapped result by
+        // Handle-carrying requests pass the wrapped result by
         // reference; phase-1 ops run through evaluateHandle.
         evaluate: async (fn: (arg: unknown) => unknown, arg: unknown) =>
           spec.evaluate(fn, substituteFakeOpHandles(arg)),
@@ -1685,7 +1648,7 @@ describe("snapshot editable-content frame classification", () => {
         built
           .filter(({ spec }) => (spec.attached ? spec.attached() : true))
           .map(({ frame }) => frame),
-      // 0.9.21: the fused prep phase identity-compares frame === page.mainFrame()
+      // The fused prep phase identity-compares frame === page.mainFrame()
       // to set isMainFrame — must return the SAME object identity frames()
       // lists (frames[0] is the main frame in every spec here).
       mainFrame: () => built[0]?.frame,
@@ -1904,7 +1867,7 @@ describe("snapshot editable-content frame classification", () => {
     // restore refills the frames cleared so far even when a later frame
     // refuses the snapshot mid-clear.
     //
-    // 0.9.21: the fused prep phase fills the caller's stashedFrames out-param
+    // The fused prep phase fills the caller's stashedFrames out-param
     // incrementally during aggregation, BEFORE a rejection is thrown, and the
     // cycle's try/finally wraps the prep call — so a prep-phase refusal still
     // reaches the restore for every frame that prepped successfully (the
@@ -2198,7 +2161,7 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
 
     const fieldInfo = () => {
       const base = state.fieldInfo ?? { tag: "input", type: "text" };
-      // 0.10.4 T19a: canned assertFillTarget response in the new shape
+      // Canned assertFillTarget response in the new shape
       // (IDL property + content attribute + own-accessor flags). The legacy
       // `type` key and the click-precheck keys stay: this canned response
       // serves every handle.evaluate consumer (fill gate, click precheck).
@@ -2365,7 +2328,7 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
     const state: FakePageState = {
       url: "https://example.com/",
       title: "Before",
-      // 0.9.1: the click pre-check resolves the ref first; declare it visible.
+      // The click pre-check resolves the ref first; declare it visible.
       visible: { "aria-ref=e5": true },
       onAction: () => {
         state.url = "https://example.com/after";
@@ -2388,7 +2351,7 @@ describe("op result shapes (act / fill_secret / navigate)", () => {
   });
 
   test("act reports urlChanged: false when the action does not navigate", async () => {
-    // 0.9.1: the click pre-check resolves the ref first; declare it visible.
+    // The click pre-check resolves the ref first; declare it visible.
     const state: FakePageState = {
       url: "https://example.com/",
       title: "Same",
@@ -3432,7 +3395,7 @@ describe("screenshot disclosure protection", () => {
     try {
       await fillSecret(SESSION, { password: PASSWORD, expectedHost: "example.com" });
       await screenshot(SESSION);
-      // 0.10.4 T19a: the scan request carries NO password values anywhere —
+      // The scan request carries NO password values anywhere —
       // matching happens in the navigator process. Pin both halves:
       // (1) no evaluate argument on ANY frame contains the secret;
       for (const call of state.evaluatedFrames) {
@@ -4087,7 +4050,7 @@ describe("0.9.2 compact snapshot pipeline", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 0.9.18 egress identity: per-session locale/timezone into the Camoucat
+// Egress identity: per-session locale/timezone into the Camoucat
 // launch (geoip: false) and the persistent-profile freeze/restore precedence.
 // ---------------------------------------------------------------------------
 
@@ -4098,7 +4061,7 @@ describe("egress identity launch options and profile freeze (0.9.18)", () => {
   let store: ProfileStore;
 
   beforeEach(() => {
-    profilesDir = mkdtempSync(join(tmpdir(), "muzzle-navigator-open-egress-"));
+    profilesDir = createTempDir("muzzle-navigator-open-egress-");
     store = new ProfileStore({
       rootDir: profilesDir,
       browserVersion: "test-browser-1",
@@ -4114,7 +4077,7 @@ describe("egress identity launch options and profile freeze (0.9.18)", () => {
     useService(defaultService);
     setProfileFlushGraceMsForTest(null);
     setProfilePostUnloadSettleMsForTest(null);
-    rmSync(profilesDir, { recursive: true, force: true });
+    removeTempDir(profilesDir);
   });
 
   /** A persistent-context fake (camoucore returns the BrowserContext directly). */
@@ -4317,7 +4280,7 @@ describe("egress identity launch options and profile freeze (0.9.18)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 0.9.21 fused snapshot cycle — fast-path orchestration tests
+// Fused snapshot cycle — fast-path orchestration tests
 //
 // The fused prep (ONE frame.evaluate per frame merging the clear/hide op,
 // the main-frame root selector and the challenge detection) makes a provably
@@ -4526,7 +4489,7 @@ describe("0.9.21 fused snapshot fast path", () => {
       if (request.op === "scan") return { found: false };
       return { restored: 0, skipped: 0 };
     };
-    // 0.10.4 T19a: phase-1 ops run through evaluateHandle.
+    // Phase-1 ops run through evaluateHandle.
     const mainFrame = {
       evaluate: mainEvaluate,
       evaluateHandle: async (fn: (arg: unknown) => unknown, arg: unknown) =>
@@ -4583,7 +4546,7 @@ describe("0.9.21 fused snapshot fast path", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 0.9.21 diff snapshot mode (opt-in) — baseline lifecycle and fallbacks.
+// Diff snapshot mode (opt-in) — baseline lifecycle and fallbacks.
 //
 // The pure diff engine is tested in snapshot-diff.test.ts; these tests pin
 // the session-service integration: when a diff is emitted vs when it falls

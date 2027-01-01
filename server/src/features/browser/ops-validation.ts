@@ -18,6 +18,7 @@ import {
   BrowserNavigateFieldsDto,
   BrowserOpenProfileFieldsDto,
   BrowserReloadFieldsDto,
+  BrowserRequestTakeoverFieldsDto,
   BrowserSnapshotFieldsDto,
   isValidIanaTimezone,
   LOCALE_BCP47_RE,
@@ -175,4 +176,18 @@ export class FillSecretParamsDto extends Validator {
   field?: "username" | "password";
 
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
+}
+
+/**
+ * `browser.request_takeover` params (HITP Phase 1 PR 3): the SHARED
+ * browser.request_takeover contract (@muzzle/protocol/browser-dto
+ * BrowserRequestTakeoverFieldsDto — the optional trimmed `reason`, at most
+ * 240 chars, no control characters) plus this surface's sessionId, so the
+ * Hub and the exclave client tool cannot drift. STRICT options: unknown keys
+ * are rejected, not stripped.
+ */
+export class RequestTakeoverParamsDto extends BrowserRequestTakeoverFieldsDto {
+  @Matches(SESSION_ID_RE)
+  @IsString()
+  sessionId: string;
 }

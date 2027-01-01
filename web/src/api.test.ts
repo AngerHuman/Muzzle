@@ -3,12 +3,18 @@ import { exclave, sudoState } from "../test/fixtures";
 import {
   ApiError,
   buildExclave,
+  downloadExclaveArtifact,
   fetchHealth,
+  fetchSession,
+  listApprovals,
+  listLogs,
   listSourceKinds,
   listSources,
   listSudoRequests,
+  logout,
   MalformedReply,
   probeSession,
+  redeemPairCode,
   revokeExclaveSudo,
   UNAUTHORIZED_EVENT,
   updateExclaveSudo,
@@ -203,5 +209,75 @@ describe("sources endpoints", () => {
     await expect(listSourceKinds()).rejects.toBeInstanceOf(MalformedReply);
     mockFetch(() => Response.json({ kinds: [] }));
     await expect(listSourceKinds()).resolves.toEqual([]);
+  });
+});
+
+describe("auth contract per endpoint (CR17-03)", () => {
+  /** Counts UNAUTHORIZED_EVENT dispatches for the duration of one test. */
+  function countEvents(): { events: () => number; restore: () => void } {
+    let count = 0;
+    const listener = () => {
+      count += 1;
+    };
+    window.addEventListener(UNAUTHORIZED_EVENT, listener);
+    return {
+      events: () => count,
+      restore: () => window.removeEventListener(UNAUTHORIZED_EVENT, listener),
+    };
+  }
+
+  test("fetchSession answers null on 401 WITHOUT dispatching UNAUTHORIZED_EVENT", async () => {
+    mockFetch(() => new Response(JSON.stringify({ error: "no" }), { status: 401 }));
+    const counter = countEvents();
+    await expect(fetchSession()).resolves.toBeNull();
+    counter.restore();
+    // The boot probe must not yank the app to /login; App reads the null.
+    expect(counter.events()).toBe(0);
+  });
+
+  test("redeemPairCode throws ApiError(401) WITHOUT dispatching UNAUTHORIZED_EVENT", async () => {
+    mockFetch(() => new Response(JSON.stringify({ error: "wrong code" }), { status: 401 }));
+    const counter = countEvents();
+    const error = await redeemPairCode("000000").catch((cause: unknown) => cause);
+    counter.restore();
+    // A wrong code at the login form is not a expired session.
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(401);
+    expect(counter.events()).toBe(0);
+  });
+
+  test("downloadExclaveArtifact dispatches UNAUTHORIZED_EVENT exactly once on 401", async () => {
+    mockFetch(() => new Response(JSON.stringify({ error: "no" }), { status: 401 }));
+    const counter = countEvents();
+    await expect(downloadExclaveArtifact("ex_1")).rejects.toBeInstanceOf(ApiError);
+    counter.restore();
+    expect(counter.events()).toBe(1);
+  });
+
+  test("a no-body mutation sends no body and no JSON content-type", async () => {
+    const calls = mockFetch(() => Response.json({ ok: true }));
+    await logout();
+    expect(calls[0]?.init?.method).toBe("POST");
+    expect(calls[0]?.init?.body).toBeUndefined();
+    expect(new Headers(calls[0]?.init?.headers).has("content-type")).toBe(false);
+  });
+});
+
+describe("query building (CR17-03)", () => {
+  test("listLogs always sends its limit default and skips unset filters", async () => {
+    const calls = mockFetch(() => Response.json([]));
+    await listLogs();
+    expect(calls[0]?.url).toBe("/api/logs?limit=200");
+    // before: 0 is a set cursor, not an absent one.
+    await listLogs({ exclaveId: "ex_1", before: 0, limit: 50 });
+    expect(calls[1]?.url).toBe("/api/logs?exclaveId=ex_1&before=0&limit=50");
+  });
+
+  test("listApprovals omits the ? entirely when no filter is set", async () => {
+    const calls = mockFetch(() => Response.json({ approvals: [], nextBefore: null }));
+    await listApprovals();
+    expect(calls[0]?.url).toBe("/api/approvals");
+    await listApprovals({ status: "waiting_human", limit: 20 });
+    expect(calls[1]?.url).toBe("/api/approvals?status=waiting_human&limit=20");
   });
 });

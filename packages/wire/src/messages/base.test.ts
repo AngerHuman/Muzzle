@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { decodeFirst } from "../../test/test-helpers";
 import {
   Attest,
   DrainAck,
@@ -14,7 +15,6 @@ import {
   type WireMessage,
   WireMessageBase,
 } from "../index";
-import { decodeFirst } from "../test-helpers";
 
 /**
  * `WireMessageBase.build` and `decodeFrame` must agree: both produce real

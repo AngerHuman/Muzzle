@@ -12,7 +12,7 @@
  * the real exclave mTLS ops wire for the op-level tests and through the
  * operator REST contour for the relay tests.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,99 +21,15 @@ import {
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
 import { MESSAGE_TYPE } from "@muzzle/wire";
-import type { ServerConfig } from "../src/core/config";
-import { type FakeNavigator, startFakeNavigator } from "./browser-helpers";
-import {
-  type MockExclaveCredentials,
-  makeTestServer,
-  openExclave,
-  opResponse,
-  sendOp,
-  type TcpConnection,
-  type TestContext,
-} from "./helpers";
+import { type BrowserStack, createBrowserStackHarness } from "./browser-stack";
+import { makeTestServer } from "./helpers";
 
 const NAVIGATOR_TOKEN = "test-navigator-token-phase1";
-const INGRESS_HOST = "navigator.test";
-const INGRESS_PORT = 9444;
-const INGRESS_SPKI_PINS = ["sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cyE="];
 
-interface BrowserStack {
-  ctx: TestContext;
-  navigator: FakeNavigator;
-  creds: MockExclaveCredentials;
-  conn: TcpConnection;
-  cleanup: () => Promise<void>;
-}
-
-const stacks: BrowserStack[] = [];
-
-afterEach(async () => {
-  while (stacks.length > 0) {
-    const stack = stacks.pop();
-    await stack?.cleanup();
-  }
+const { callOp, setupBrowserStack } = createBrowserStackHarness({
+  navigatorToken: NAVIGATOR_TOKEN,
+  tempPrefix: "muzzle-browser-phase1-",
 });
-
-let opIdCounter = 1;
-
-interface OpReply {
-  type: number;
-  opId: number | null;
-  result: Record<string, unknown>;
-  code?: string;
-  message?: string;
-  details?: Record<string, unknown>;
-}
-
-async function callOp(
-  conn: TcpConnection,
-  method: string,
-  params: Record<string, unknown> = {},
-): Promise<OpReply> {
-  const opId = opIdCounter++;
-  sendOp(conn, opId, method, params);
-  const frame = (await opResponse(conn, opId, 8000)) as Record<string, unknown>;
-  return { result: {}, ...frame } as unknown as OpReply;
-}
-
-async function setupBrowserStack(
-  overrides: Partial<ServerConfig> = {},
-  connectOpts: { helloCapabilities?: readonly string[] } = {},
-): Promise<BrowserStack> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "muzzle-browser-phase1-"));
-  const navigator = await startFakeNavigator(NAVIGATOR_TOKEN);
-  const ctx = await makeTestServer({
-    navigatorUrl: navigator.url,
-    navigatorToken: NAVIGATOR_TOKEN,
-    browserAllowInsecureNavigator: true,
-    browserEgressIngressHost: INGRESS_HOST,
-    browserEgressIngressPort: INGRESS_PORT,
-    browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
-    browserSessionIdleMs: 600_000,
-    browserHealthMs: 60_000,
-    ...overrides,
-  });
-  await ctx.login();
-  const built = await ctx.buildMockExclave();
-  const creds = built.credentials;
-  const { connection } = await openExclave(ctx, creds, connectOpts);
-  const stack: BrowserStack = {
-    ctx,
-    navigator,
-    creds,
-    conn: connection,
-    cleanup: async () => {
-      connection.close();
-      await connection.closed.catch(() => {});
-      await ctx.cleanup();
-      await navigator.stop();
-      fs.rmSync(dir, { recursive: true, force: true });
-    },
-  };
-  stacks.push(stack);
-  return stack;
-}
 
 async function openSessionId(
   stack: BrowserStack,

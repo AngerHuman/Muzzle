@@ -16,7 +16,7 @@
  *   screenshot artifact, inline capture) so 1 screenshot pixel = 1 CSS
  *   pixel at any DPR.
  *
- * Uses the shared fake-browser harness (./fake-browser) against a real
+ * Uses the shared fake-browser harness (../test/fake-browser) against a real
  * egress ingress and loopback proxy — the same pattern as
  * sessions-tickets.test.ts.
  */
@@ -24,9 +24,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { makeHarness, type TicketPageSpec } from "../test/fake-browser";
 import { ArtifactStore } from "./artifact-store";
 import { EgressIngress } from "./egress-ingress";
-import { makeHarness, type TicketPageSpec } from "./fake-browser";
 import { SessionService } from "./session-service";
 import {
   NAVIGATE_TIMEOUT_MS,

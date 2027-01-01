@@ -96,14 +96,6 @@ export function closeOpenExclaveSessionRows(
   return result.changes;
 }
 
-export function countSessionRows(db: Database, activeOnly: boolean): number {
-  const sql = activeOnly
-    ? "SELECT COUNT(*) AS count FROM sessions WHERE disconnected_at IS NULL"
-    : "SELECT COUNT(*) AS count FROM sessions";
-  const row = db.query(sql).get() as { count: number } | null;
-  return row?.count ?? 0;
-}
-
 /** Active and total session counts in one scan instead of two COUNT queries. */
 export function countSessionRowsSummary(db: Database): { active: number; total: number } {
   const row = db

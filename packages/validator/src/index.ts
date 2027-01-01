@@ -1,5 +1,12 @@
 export { compile, compilePartial, isRecord } from "./compiler";
 export * from "./decorators";
+export {
+  collectSchemaMetadata,
+  emitJsonSchema,
+  JsonSchema,
+  type JsonSchemaMetadata,
+  SCHEMA_STORE,
+} from "./schema";
 export type {
   CompiledValidator,
   CompileOptions,

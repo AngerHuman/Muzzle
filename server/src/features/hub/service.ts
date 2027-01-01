@@ -4,7 +4,7 @@ import type { ServerConfig } from "../../core/config";
 import type { ExclavePresence, ExclaveRecord, PresenceSource } from "../exclaves";
 import type { OpLogRecord } from "../logs";
 import { closeAllOpenSessions } from "../sessions";
-import { type AdminApprovalsSource, AdminBus } from "./admin-bus";
+import { type AdminActiveTakeoversSource, type AdminApprovalsSource, AdminBus } from "./admin-bus";
 import type { AdminReqId } from "./admin-requests";
 import { Heartbeat } from "./heartbeat";
 import {
@@ -50,9 +50,10 @@ export class Hub implements PresenceSource, AdminNotifications {
     private readonly db: Database,
     config: ServerConfig,
     approvals?: AdminApprovalsSource,
+    activeTakeovers?: AdminActiveTakeoversSource,
   ) {
     this.presence = new Presence(db, this.slots);
-    this.adminBus = new AdminBus(db, this.presence, approvals);
+    this.adminBus = new AdminBus(db, this.presence, approvals, activeTakeovers);
     this.lifecycle = new SessionLifecycle(
       db,
       config,

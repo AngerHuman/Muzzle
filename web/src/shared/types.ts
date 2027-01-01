@@ -1,16 +1,12 @@
 import {
   type AdminOperationProjection,
-  CONFIG_FIELD_TYPES,
   type ExclaveRecord,
   type ExclaveSession,
   type OpLogEntry,
   type SecretRecord,
-  SOURCE_STATUSES,
   type SourceKindDescriptor,
   type SourceRecord,
 } from "@muzzle/protocol/admin";
-import { OPERATION_STATUSES } from "@muzzle/protocol/operations";
-import { isUpdateStatus } from "@muzzle/protocol/update";
 import {
   type BuildTarget,
   compareProductVersions,
@@ -19,12 +15,20 @@ import {
   FIELD_PRESENT,
   OPS_METHOD_NAMES,
   BUILD_TARGETS as PROTOCOL_BUILD_TARGETS,
-  REFRESH_MODES,
   SECRET_FIELDS_BY_TYPE,
   SECRET_TYPES,
   type SecretModes,
   type SecretType,
 } from "@muzzle/protocol/vocabulary";
+import {
+  AdminOperationProjectionDto,
+  ExclaveRecordDto,
+  ExclaveSessionDto,
+  OpLogEntryDto,
+  SecretRecordDto,
+  SourceKindDescriptorDto,
+  SourceSummaryDto,
+} from "./wire-dtos";
 
 // Types and values that are only passed through: re-export straight from the
 // protocol package instead of importing them into this module. The browser
@@ -147,53 +151,15 @@ export function deriveExclavePresence(exclave: ExclaveRecord): ExclavePresenceSt
  * Runtime guard for exclave records crossing the wire (REST and WS). Checks
  * every field the UI dereferences, including the live presence fields that
  * are spread into page state — a record that passes here cannot poison good
- * state with `connected: "yes"` or a non-numeric tally.
+ * state with `connected: "yes"` or a non-numeric tally. Backed by
+ * `ExclaveRecordDto` (`./wire-dtos`), the declarative form of these checks.
  *
  * Deliberately not checked: the optional `sudo` field. A record whose sudo
  * projection is missing or malformed still passes — the sudo section falls
  * back to `LEGACY_SUDO` rather than the whole row being dropped.
  */
 export function isExclaveRecord(value: unknown): value is ExclaveRecord {
-  if (value === null || typeof value !== "object") return false;
-  const row = value as Record<string, unknown>;
-  const optionalBoolean = (key: string): boolean => {
-    const field = row[key];
-    return field === undefined || typeof field === "boolean";
-  };
-  const optionalNumber = (key: string): boolean => {
-    const field = row[key];
-    return field === undefined || (typeof field === "number" && Number.isFinite(field));
-  };
-  const optionalStringOrNull = (key: string): boolean => {
-    const field = row[key];
-    return field === undefined || field === null || typeof field === "string";
-  };
-  return (
-    typeof row.id === "string" &&
-    typeof row.name === "string" &&
-    typeof row.baseUrl === "string" &&
-    typeof row.target === "string" &&
-    isBuildTarget(row.target) &&
-    typeof row.token === "string" &&
-    (row.status === "active" || row.status === "revoked") &&
-    typeof row.createdAt === "string" &&
-    typeof row.sizeBytes === "number" &&
-    typeof row.downloads === "number" &&
-    optionalBoolean("connected") &&
-    optionalNumber("activeSessions") &&
-    optionalNumber("conflictCount") &&
-    optionalStringOrNull("lastSeenAt") &&
-    optionalStringOrNull("lastConflictAt") &&
-    optionalStringOrNull("binaryVersion") &&
-    optionalBoolean("binaryVersionOutdated") &&
-    optionalStringOrNull("revokedAt") &&
-    optionalStringOrNull("availableVersion") &&
-    optionalStringOrNull("rollbackVersion") &&
-    optionalStringOrNull("stagedVersion") &&
-    optionalStringOrNull("updateError") &&
-    optionalStringOrNull("binarySha256") &&
-    (row.updateStatus === undefined || isUpdateStatus(row.updateStatus))
-  );
+  return ExclaveRecordDto.validate(value).ok;
 }
 
 /**
@@ -230,60 +196,25 @@ export function deriveUpdateView(exclave: ExclaveRecord): ExclaveUpdateView {
 /**
  * Runtime guard for session records crossing the wire (REST session history
  * and the session payloads inside connection events). Checks every field the
- * detail dialog dereferences.
+ * detail dialog dereferences. Backed by `ExclaveSessionDto` (`./wire-dtos`);
+ * the nullable fields require their key to be present (null or string), like
+ * the server always sends them.
  */
 export function isExclaveSession(value: unknown): value is ExclaveSession {
-  if (value === null || typeof value !== "object") return false;
-  const row = value as Record<string, unknown>;
-  const optionalStringOrNull = (key: string): boolean => {
-    const field = row[key];
-    return field === null || typeof field === "string";
-  };
-  return (
-    typeof row.id === "string" &&
-    typeof row.exclaveId === "string" &&
-    typeof row.connectedAt === "string" &&
-    typeof row.lastHeartbeatAt === "string" &&
-    optionalStringOrNull("exclaveName") &&
-    optionalStringOrNull("disconnectedAt") &&
-    optionalStringOrNull("remoteAddr") &&
-    optionalStringOrNull("userAgent") &&
-    optionalStringOrNull("closeReason") &&
-    (row.durationSeconds === null || typeof row.durationSeconds === "number")
-  );
+  return ExclaveSessionDto.validate(value).ok;
 }
 
 /**
  * Runtime guard for ops-log rows crossing the wire (REST pages and the
  * `logs.entry` tail). Checks every field the logs table dereferences; a row
  * with a missing or wrongly-typed field is dropped rather than rendered
- * half-wide.
+ * half-wide. Backed by `OpLogEntryDto` (`./wire-dtos`).
+ *
+ * `sourceId` was added after the first ops-log shape: an older gateway may
+ * omit the key entirely, so absent/null/string all pass.
  */
 export function isOpLogEntry(value: unknown): value is OpLogEntry {
-  if (value === null || typeof value !== "object") return false;
-  const row = value as Record<string, unknown>;
-  const optionalStringOrNull = (key: string): boolean => {
-    const field = row[key];
-    return field === null || typeof field === "string";
-  };
-  return (
-    typeof row.id === "number" &&
-    Number.isSafeInteger(row.id) &&
-    typeof row.ts === "string" &&
-    typeof row.exclaveId === "string" &&
-    (row.status === "ok" || row.status === "err") &&
-    typeof row.paramsTruncated === "boolean" &&
-    typeof row.durationMs === "number" &&
-    optionalStringOrNull("exclaveName") &&
-    optionalStringOrNull("sessionId") &&
-    optionalStringOrNull("method") &&
-    optionalStringOrNull("params") &&
-    optionalStringOrNull("errorCode") &&
-    (row.opId === null || (typeof row.opId === "number" && Number.isSafeInteger(row.opId))) &&
-    // `sourceId` was added after the first ops-log shape: an older gateway may
-    // omit the key entirely, so absent/null/string all pass.
-    (row.sourceId === undefined || row.sourceId === null || typeof row.sourceId === "string")
-  );
+  return OpLogEntryDto.validate(value).ok;
 }
 
 /**
@@ -294,29 +225,10 @@ export function isOpLogEntry(value: unknown): value is OpLogEntry {
  * passed through unvalidated, and `errorCode` is validated as an optional
  * string because the status pill renders it (0.10.7 T4: a `consumed` row
  * that carries one is a failed materialization, never a clean consumption).
+ * Backed by `AdminOperationProjectionDto` (`./wire-dtos`).
  */
 export function isAdminOperationProjection(value: unknown): value is AdminOperationProjection {
-  if (value === null || typeof value !== "object") return false;
-  const row = value as Record<string, unknown>;
-  const optionalString = (key: string): boolean => {
-    const field = row[key];
-    return field === undefined || typeof field === "string";
-  };
-  return (
-    typeof row.operationId === "string" &&
-    typeof row.exclaveId === "string" &&
-    typeof row.kind === "string" &&
-    typeof row.status === "string" &&
-    (OPERATION_STATUSES as readonly string[]).includes(row.status) &&
-    typeof row.requiresApproval === "boolean" &&
-    typeof row.summary === "string" &&
-    typeof row.createdAt === "string" &&
-    typeof row.updatedAt === "string" &&
-    (row.expiresAt === null || typeof row.expiresAt === "string") &&
-    optionalString("decisionActor") &&
-    optionalString("decisionNote") &&
-    optionalString("errorCode")
-  );
+  return AdminOperationProjectionDto.validate(value).ok;
 }
 
 /**
@@ -470,55 +382,22 @@ export function isBoundFieldMarker(value: string): boolean {
  * the search and the form dereference: the identity a row is keyed by, the
  * type the label lookup needs (an unknown type would render an empty badge),
  * the two arrays the scope cell maps over, the note the search lowercases, and
- * the mode flags the pills and the filter chips read.
+ * the mode flags the pills and the filter chips read. Backed by
+ * `SecretRecordDto` (`./wire-dtos`).
  *
  * Deliberately not checked: `maskedFields` content (its shape belongs to the
- * secret's type), `origin`, `source`, `externalRef`, `freshness` and the other
- * provenance fields. A server that predates external sources sends none of
- * them, and a row is not dropped for a field the console only passes through.
+ * secret's type), `origin`, `freshness` and the other provenance fields. A
+ * server that predates external sources sends none of them, and a row is not
+ * dropped for a field the console only passes through. `source`,
+ * `externalRef` and `externalDeletedAt` are checked as optional nullable
+ * strings — present but wrongly typed still drops the row.
+ *
+ * Intentional narrowing (CR17-02): `maskedFields` must be a plain object —
+ * the old `typeof === "object"` check also accepted arrays, which no producer
+ * ever sends and the wire type never allows.
  */
 export function isSecretRecord(value: unknown): value is SecretRecord {
-  if (value === null || typeof value !== "object") return false;
-  const row = value as Record<string, unknown>;
-  const modes = row.modes;
-  const optionalStringOrNull = (key: string): boolean => {
-    const field = row[key];
-    return field === undefined || field === null || typeof field === "string";
-  };
-  const strings = (field: unknown): boolean =>
-    Array.isArray(field) && field.every((item) => typeof item === "string");
-  const optionalStringMap = (key: string): boolean => {
-    const field = row[key];
-    if (field === undefined) return true;
-    return (
-      typeof field === "object" &&
-      field !== null &&
-      !Array.isArray(field) &&
-      Object.values(field).every((value) => typeof value === "string")
-    );
-  };
-
-  return (
-    typeof row.id === "string" &&
-    typeof row.key === "string" &&
-    typeof row.type === "string" &&
-    SECRET_TYPES.some((type) => type === row.type) &&
-    typeof row.note === "string" &&
-    typeof row.updatedAt === "string" &&
-    typeof row.maskedFields === "object" &&
-    row.maskedFields !== null &&
-    typeof modes === "object" &&
-    modes !== null &&
-    typeof (modes as Record<string, unknown>).plain === "boolean" &&
-    typeof (modes as Record<string, unknown>).inject === "boolean" &&
-    typeof (modes as Record<string, unknown>).browser === "boolean" &&
-    strings(row.allowedDomains) &&
-    strings(row.allowedBins) &&
-    optionalStringMap("fields") &&
-    optionalStringOrNull("source") &&
-    optionalStringOrNull("externalRef") &&
-    optionalStringOrNull("externalDeletedAt")
-  );
+  return SecretRecordDto.validate(value).ok;
 }
 
 /**
@@ -744,86 +623,28 @@ export type SourceSummary = SourceRecord;
  * Runtime guard for source rows crossing the wire. Covers what the table and
  * the items dialog dereference — identity, the flags that become pills, the
  * freshness pair the synced column formats, and `config`, whose shape belongs
- * to the driver and is not narrowed here.
+ * to the driver and is not narrowed here. Backed by `SourceSummaryDto`
+ * (`./wire-dtos`).
  *
  * Deliberately not checked: `baseUrl`, `createdAt`/`updatedAt`, `refreshTtlMs`
  * and `maxConcurrent`. Nothing renders them, and a row should not be dropped
  * for a field the console never shows.
+ *
+ * Intentional narrowing (CR17-02): `config` must be a plain object — the old
+ * `typeof === "object"` check also accepted arrays, which no producer ever
+ * sends and the wire type never allows.
  */
 export function isSourceSummary(value: unknown): value is SourceSummary {
-  if (value === null || typeof value !== "object") return false;
-  const row = value as Record<string, unknown>;
-  const optionalStringOrNull = (key: string): boolean => {
-    const field = row[key];
-    return field === undefined || field === null || typeof field === "string";
-  };
-  const modes = row.defaultModes as Record<string, unknown> | null | undefined;
-  const modesValid =
-    modes === undefined ||
-    (modes !== null &&
-      typeof modes === "object" &&
-      typeof modes.plain === "boolean" &&
-      typeof modes.inject === "boolean" &&
-      typeof modes.browser === "boolean");
-  const freshness = row.freshness as Record<string, unknown> | null;
-  return (
-    typeof row.id === "string" &&
-    typeof row.name === "string" &&
-    typeof row.kind === "string" &&
-    typeof row.enabled === "boolean" &&
-    typeof row.decryptable === "boolean" &&
-    typeof row.status === "string" &&
-    (SOURCE_STATUSES as readonly string[]).includes(row.status) &&
-    modesValid &&
-    typeof freshness === "object" &&
-    freshness !== null &&
-    typeof freshness.mode === "string" &&
-    (REFRESH_MODES as readonly string[]).includes(freshness.mode) &&
-    optionalStringOrNull("lastError") &&
-    optionalStringOrNull("credentialRef") &&
-    (freshness.syncedAt === undefined ||
-      freshness.syncedAt === null ||
-      typeof freshness.syncedAt === "string") &&
-    typeof row.config === "object" &&
-    row.config !== null
-  );
+  return SourceSummaryDto.validate(value).ok;
 }
 
 /**
  * A descriptor is only usable if every shape the create dialog dereferences is
  * sound — not just the two relation arrays' existence. Nested garbage would
- * otherwise crash `relationHint()` or the enum/field renderers.
+ * otherwise crash `relationHint()` or the enum/field renderers. Backed by
+ * `SourceKindDescriptorDto` (`./wire-dtos`), which nests `SourceConfigDto` and
+ * `SourceConfigFieldDto` for the config tree.
  */
-function isConfigField(value: unknown): boolean {
-  if (value === null || typeof value !== "object") return false;
-  const field = value as Record<string, unknown>;
-  return (
-    typeof field.name === "string" &&
-    typeof field.type === "string" &&
-    (CONFIG_FIELD_TYPES as readonly string[]).includes(field.type) &&
-    typeof field.label === "string" &&
-    typeof field.required === "boolean" &&
-    (field.values === undefined ||
-      (Array.isArray(field.values) && field.values.every((entry) => typeof entry === "string")))
-  );
-}
-
 export function isSourceKindDescriptor(value: unknown): value is SourceKindDescriptor {
-  if (value === null || typeof value !== "object") return false;
-  const row = value as Record<string, unknown>;
-  const config = row.config;
-  if (config === null || typeof config !== "object") return false;
-  const shape = config as Record<string, unknown>;
-  return (
-    typeof row.kind === "string" &&
-    typeof row.requiresBaseUrl === "boolean" &&
-    Array.isArray(shape.fields) &&
-    shape.fields.every(isConfigField) &&
-    Array.isArray(shape.together) &&
-    shape.together.every(
-      (group) => Array.isArray(group) && group.every((item) => typeof item === "string"),
-    ) &&
-    Array.isArray(shape.atLeastOneOf) &&
-    shape.atLeastOneOf.every((item) => typeof item === "string")
-  );
+  return SourceKindDescriptorDto.validate(value).ok;
 }

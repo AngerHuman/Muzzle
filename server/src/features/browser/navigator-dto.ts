@@ -37,8 +37,9 @@ import {
   MEDIA_ARTIFACT_ID_RE,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
-import { ID_SEGMENT_RE } from "@muzzle/protocol/wire-shapes";
+import { ID_SEGMENT_RE, SHA256_HEX_RE } from "@muzzle/protocol/wire-shapes";
 import {
+  CoerceNumber,
   IsArrayOf,
   IsBoolean,
   IsIn,
@@ -48,13 +49,13 @@ import {
   IsOptional,
   IsString,
   Matches,
+  Max,
   Min,
   STRICT_VALIDATE_OPTIONS,
   Type,
   ValidateNested,
   Validator,
 } from "@muzzle/validator";
-import { isRecord } from "../../core/validation";
 
 export interface NavigatorSessionOpen {
   sessionId: string;
@@ -353,17 +354,30 @@ export class NavigatorCloseAnswerDto extends Validator {
 }
 
 /**
- * F14: shared guard for the nested `challenge` object — the validator has no
- * nested-DTO decorator, so challenge-bearing answers check it after the
- * enclosing DTO parse. Fail-closed: anything outside the documented shape
- * (including `detected: true, kind: null` UNVERIFIABLE, which IS valid) is
- * rejected rather than cast.
+ * F14: the nested `challenge` object of a navigate/reload/snapshot/
+ * fill-secret answer. `detected: true, kind: null` is the UNVERIFIABLE
+ * state (the in-page scan could not run) — fail-closed, never a false
+ * "clean", and VALID. Tolerant (default) options like the enclosing answer
+ * DTOs: unknown keys are stripped for version skew, a malformed known
+ * field fails the parse closed.
+ */
+class NavigatorChallengeStateDto extends Validator {
+  @IsBoolean()
+  detected: boolean;
+
+  @IsIn(BROWSER_CHALLENGE_KINDS)
+  @IsString()
+  @IsNullable()
+  kind: BrowserChallengeKind | null;
+}
+
+/**
+ * F14: shared guard for the nested `challenge` object — delegates to
+ * NavigatorChallengeStateDto so the guard and the answer DTOs cannot
+ * drift; kept as an export for existing import paths.
  */
 export function isNavigatorChallengeState(value: unknown): value is NavigatorChallengeState {
-  if (!isRecord(value)) return false;
-  if (typeof value.detected !== "boolean") return false;
-  const kind = value.kind;
-  return kind === null || (BROWSER_CHALLENGE_KINDS as readonly unknown[]).includes(kind);
+  return NavigatorChallengeStateDto.validate(value).ok;
 }
 
 /**
@@ -486,6 +500,14 @@ export class NavigatorNavigateAnswerDto extends Validator {
   @Type(() => DownloadArtifactDescriptorDto)
   @IsOptional()
   download?: DownloadArtifactDescriptor;
+
+  // F14: the challenge/interstitial state of the final page. Declared LAST
+  // so a malformed known field above still reports before a malformed
+  // challenge (the pre-nested-DTO precedence: enclosing parse, then the
+  // challenge guard). Required — the navigator always answers it.
+  @ValidateNested()
+  @Type(() => NavigatorChallengeStateDto)
+  challenge: NavigatorChallengeState;
 }
 
 /**
@@ -513,6 +535,12 @@ export class NavigatorSnapshotAnswerDto extends Validator {
   @IsString()
   @IsOptional()
   modeEffective?: BrowserSnapshotMode;
+
+  // F14: the challenge/interstitial state of the snapshotted page.
+  // Required — the navigator always answers it.
+  @ValidateNested()
+  @Type(() => NavigatorChallengeStateDto)
+  challenge: NavigatorChallengeState;
 }
 
 export class NavigatorUrlAnswerDto extends Validator {
@@ -617,6 +645,14 @@ export class NavigatorFillSecretAnswerDto extends Validator {
 
   @IsIn(BROWSER_FILL_STATUSES)
   status: NavigatorFillStatus;
+
+  // F14: optional for version skew — an older navigator never sends it;
+  // when present it must be well-formed. @IsOptional sits at the bottom so
+  // an absent field short-circuits before the nested validation runs.
+  @ValidateNested()
+  @Type(() => NavigatorChallengeStateDto)
+  @IsOptional()
+  challenge?: NavigatorChallengeState;
 }
 
 export class NavigatorScreenshotAnswerDto extends Validator {
@@ -667,6 +703,119 @@ export class NavigatorRevokedAnswerDto extends Validator {
   @IsNumber()
   revoked: number;
 }
+
+/**
+ * HITP Phase 1 PR 2/3: the POST /sessions/:id/takeover-state answer —
+ * `{ ok: true, active }` echoing the applied state. `active: true`
+ * suppresses recording fail-closed (irreversible); `active: false` releases
+ * every held key/button.
+ */
+export class NavigatorTakeoverStateAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsBoolean()
+  active: boolean;
+}
+
+// --- live-frame / operator-input answers (HITP Phase 1 PR 2/4) ------------------
+
+/** The suppression reasons the navigator's live-frame answer carries. */
+export const LIVE_FRAME_SUPPRESSED_REASONS = ["sensitive", "unmaskable"] as const;
+export type LiveFrameSuppressedReason = (typeof LIVE_FRAME_SUPPRESSED_REASONS)[number];
+
+/** A live-frame dimension (CSS px) — the uint16 range the binary header carries. */
+const LIVE_FRAME_DIMENSION_MESSAGE = "frame width/height must be an integer between 1 and 65535";
+
+/**
+ * The discriminator of the navigator's JSON live-frame answers (`unchanged`
+ * vs `suppressed`; a new frame is a binary image/jpeg answer, not JSON).
+ * Tolerant options like every answer DTO here.
+ */
+export class NavigatorLiveFrameKindDto extends Validator {
+  @IsIn(["unchanged", "suppressed"])
+  @IsString()
+  kind: "unchanged" | "suppressed";
+}
+
+/**
+ * The `unchanged` live-frame answer: the requester's lastSha256 matched the
+ * current frame, so the navigator returns metadata only (zero pixel bytes).
+ */
+export class NavigatorLiveFrameUnchangedDto extends Validator {
+  @IsIn(["unchanged"])
+  @IsString()
+  kind: "unchanged";
+
+  @Matches(SHA256_HEX_RE)
+  @IsString()
+  sha256: string;
+
+  @Max(65_535, LIVE_FRAME_DIMENSION_MESSAGE)
+  @Min(1, LIVE_FRAME_DIMENSION_MESSAGE)
+  @IsInt(LIVE_FRAME_DIMENSION_MESSAGE)
+  width: number;
+
+  @Max(65_535, LIVE_FRAME_DIMENSION_MESSAGE)
+  @Min(1, LIVE_FRAME_DIMENSION_MESSAGE)
+  @IsInt(LIVE_FRAME_DIMENSION_MESSAGE)
+  height: number;
+}
+
+/**
+ * The `suppressed` live-frame answer: the disclosure protection refused the
+ * capture. The reason only — never an error, never pixels.
+ */
+export class NavigatorLiveFrameSuppressedDto extends Validator {
+  @IsIn(["suppressed"])
+  @IsString()
+  kind: "suppressed";
+
+  @IsIn(LIVE_FRAME_SUPPRESSED_REASONS)
+  @IsString()
+  reason: LiveFrameSuppressedReason;
+}
+
+/**
+ * The X-Frame-* metadata headers of a binary (image/jpeg) live-frame answer.
+ * Header values arrive as strings, so the dimensions are coerced before the
+ * integer/range checks (decorator order is bottom-up: @CoerceNumber sits
+ * closest to the field and runs first).
+ */
+export class LiveFrameHeadersDto extends Validator {
+  @Matches(SHA256_HEX_RE)
+  @IsString()
+  sha256: string;
+
+  @Max(65_535, LIVE_FRAME_DIMENSION_MESSAGE)
+  @Min(1, LIVE_FRAME_DIMENSION_MESSAGE)
+  @IsInt(LIVE_FRAME_DIMENSION_MESSAGE)
+  @CoerceNumber()
+  width: number;
+
+  @Max(65_535, LIVE_FRAME_DIMENSION_MESSAGE)
+  @Min(1, LIVE_FRAME_DIMENSION_MESSAGE)
+  @IsInt(LIVE_FRAME_DIMENSION_MESSAGE)
+  @CoerceNumber()
+  height: number;
+}
+
+/** The operator-input answer (`{ ok: true }`). */
+export class NavigatorOperatorInputAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+}
+
+/**
+ * The validated result of one live-frame request (HITP Phase 1 PR 4): a new
+ * binary frame (raw JPEG bytes + metadata), an `unchanged` answer (the
+ * requester's digest matched — metadata only, zero pixel bytes) or a
+ * `suppressed` answer (the disclosure protection refused — reason only).
+ */
+export type NavigatorLiveFrameResult =
+  | { kind: "frame"; jpeg: Uint8Array; sha256: string; width: number; height: number }
+  | { kind: "unchanged"; sha256: string; width: number; height: number }
+  | { kind: "suppressed"; reason: LiveFrameSuppressedReason };
 
 export interface NavigatorHealth {
   ok: boolean;

@@ -3,20 +3,17 @@ import {
   assertNotInterpreter,
   assertSafeEnv,
   FORBIDDEN_ENV_KEYS,
-  hasNul,
   INTERPRETER_DENYLIST,
   InvariantError,
-  isAbsolutePathWithoutDotDot,
   isForbiddenEnvKey,
   isInterpreterBasename,
-  RUNNER_OWNED_ENV_KEYS,
 } from "./invariants";
 
 /**
  * The invariants are the only command-shape rules left after the policy file
  * went away, and they are documented as a sanity guard rather than a security
  * boundary (see the module comment). These tests pin the *guard* — the
- * denylist membership, the exact env keys the runner owns — not a security
+ * denylist membership and the forbidden env keys — not a security
  * property: `busybox sh` and friends are expected to pass.
  */
 
@@ -98,7 +95,7 @@ describe("the interpreter denylist", () => {
 });
 
 describe("the environment guard", () => {
-  test("names the re-executing keys and keeps the runner-owned three separate", () => {
+  test("names the re-executing keys", () => {
     expect([...FORBIDDEN_ENV_KEYS].sort()).toEqual([
       "BASH_ENV",
       "ENV",
@@ -107,12 +104,6 @@ describe("the environment guard", () => {
       "PYTHONHOME",
       "PYTHONPATH",
     ]);
-    // PATH/HOME/LANG are emitted by the runner itself, so they are not
-    // "forbidden" — they are simply not something an input may provide.
-    expect([...RUNNER_OWNED_ENV_KEYS].sort()).toEqual(["HOME", "LANG", "PATH"]);
-    for (const key of RUNNER_OWNED_ENV_KEYS) {
-      expect(isForbiddenEnvKey(key), key).toBe(false);
-    }
     expect(isForbiddenEnvKey("LD_PRELOAD")).toBe(true);
     expect(isForbiddenEnvKey("LD_LIBRARY_PATH")).toBe(true);
     expect(isForbiddenEnvKey("GIT_TRACE")).toBe(false);
@@ -129,20 +120,5 @@ describe("the environment guard", () => {
       env[key] = "/tmp/x";
       expect(() => assertSafeEnv(env), key).toThrow(InvariantError);
     }
-  });
-});
-
-describe("path and arg helpers", () => {
-  test("isAbsolutePathWithoutDotDot", () => {
-    expect(isAbsolutePathWithoutDotDot("/usr/bin/uname")).toBe(true);
-    expect(isAbsolutePathWithoutDotDot("/")).toBe(true);
-    expect(isAbsolutePathWithoutDotDot("usr/bin/uname")).toBe(false);
-    expect(isAbsolutePathWithoutDotDot("/usr/../bin/uname")).toBe(false);
-    expect(isAbsolutePathWithoutDotDot(`/${"x".repeat(1024)}`)).toBe(false);
-  });
-
-  test("hasNul", () => {
-    expect(hasNul("a\0b")).toBe(true);
-    expect(hasNul("ab")).toBe(false);
   });
 });

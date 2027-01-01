@@ -141,7 +141,7 @@ export function createOperationsOpsHandler(deps: OperationsServiceDeps): Exclave
     },
     "operations.wait": async (conn, opId, params, payload) => {
       const validated = validateOperationsWaitParams(params);
-      // The effective Hub deadline (ports-v2 clamps the caller's deadline to
+      // The effective Hub deadline (tunnel-ports clamps the caller's deadline to
       // the matrix cap and stamps it on the payload); absent, non-finite or
       // non-positive → the matrix cap (defense in depth: a NaN/Infinity
       // deadline must never widen the wait).
@@ -174,6 +174,21 @@ export function createOperationsOpsHandler(deps: OperationsServiceDeps): Exclave
     "operations.cancel": async (conn, opId, params) => {
       const validated = validateOperationsCancelParams(params);
       const result = handleOperationsCancel(deps, conn.identity.exclaveId, validated.operationId);
+      // HITP Phase 1 PR 3: cancelling a browser.takeover operation releases
+      // the adapter's live takeover state (the row is already cancelled;
+      // the hook only cleans up in-memory state). Hook failures are logged
+      // and swallowed — the cancel itself already committed.
+      if (result.kind === "browser.takeover" && deps.onOperationCancelled !== undefined) {
+        try {
+          deps.onOperationCancelled(result);
+        } catch (error) {
+          console.warn(
+            `[operations] onOperationCancelled hook failed for ${result.operationId}: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      }
       return sendOpsOk(conn, opId, result);
     },
   };

@@ -24,22 +24,36 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import type { BrowserAutoScreenshotMode, BrowserProfileStatus } from "@muzzle/protocol/browser-dto";
+import { BROWSER_TAKEOVER_LIMITS, type BrowserTakeoverStatus } from "@muzzle/protocol/browser-dto";
 import {
   EGRESS_ALLOWED_PORTS,
   type EgressGrant,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
+import { OPERATION_LIMITS, OPERATION_STAMPED_ERROR_CODES } from "@muzzle/protocol/operations";
 import { MAX_OP_ID } from "@muzzle/wire";
 import type { BrowserPolicyChangeScope } from "../../core/browser-policy";
 import type { ServerConfig } from "../../core/config";
 import { clampOpResultBytes } from "../../core/ops";
+import {
+  type CreateOperationOutcome,
+  createOperation,
+  decideOperation,
+  emitOperationCreated,
+  expireOperationNow,
+  extendOperationExpiry,
+  failOperation,
+  handleOperationsCancel,
+  OperationsError,
+  type OperationsServiceDeps,
+} from "../operations";
 import {
   BROWSER_ERROR_MESSAGES,
   BROWSER_SESSION_CAP_MESSAGES,
   BrowserServiceError,
   type BrowserServiceErrorCode,
   type BrowserSessionCapKind,
-  NAVIGATOR_ERROR_CODE_MAP,
+  lookupNavigatorHubCode,
 } from "./error-catalog";
 import { type NavigatorChallengeState, NavigatorClient, NavigatorError } from "./navigator-client";
 import { BrowserProfileCoordinator } from "./profile-coordinator";
@@ -108,6 +122,124 @@ export function browserMaxResultBytes(opsFrameBytes: number): number {
 
 export type BrowserSessionStatus = "active" | "terminated";
 
+/**
+ * HITP Phase 1 PR 3: the in-memory takeover state of one browser session —
+ * the SINGLE authority for takeover states (`none | requested | active`).
+ * The linked `operations` row keeps the generic lifecycle only
+ * (`waiting_human` while requested/active → `ready` on operator release →
+ * `consumed` via operations.claim + the registered materializer;
+ * `cancelled`/`expired`/`failed` on the exit paths). No parallel state
+ * machine rides the row.
+ *
+ * Every deadline is clamped to the session's `grantExpiresAt` at runtime;
+ * the grant itself is never extended. All fields are metadata — never
+ * input, pixels, coordinates, typed text, tickets or secrets.
+ */
+export interface BrowserTakeoverState {
+  /** The takeover status; `none` is the default. */
+  status: BrowserTakeoverStatus;
+  /** The linked browser.takeover operation id, when one is attached. */
+  operationId: string | null;
+  /** The agent-supplied reason (bounded, control-char-free wire shape). */
+  reason: string | null;
+  /** Epoch ms when the takeover was requested. */
+  requestedAt: number | null;
+  /** Epoch ms deadline of the request TTL (clamped to grantExpiresAt). */
+  requestExpiresAt: number | null;
+  /** The exclusive operator lease id (`lse_<32hex>`) while active. */
+  leaseId: string | null;
+  /** The operator identity that holds the lease. */
+  claimedBy: string | null;
+  /** Epoch ms when the lease was claimed. */
+  claimedAt: number | null;
+  /** Epoch ms of the last operator input (idle-timeout baseline). */
+  lastInputAt: number | null;
+  /** Epoch ms hard cap of the active takeover (clamped to grantExpiresAt). */
+  activeMaxExpiresAt: number | null;
+  /** Epoch ms deadline of the controller-disconnect grace, when running. */
+  disconnectGraceUntil: number | null;
+  /** PR 4 placeholder: the controller socket correlation id. */
+  controllerSocketId: string | null;
+  /** Internal: a claim's navigator call is in flight (concurrency guard). */
+  claimInFlight: boolean;
+  /** Internal: the single armed deadline timer (earliest pending deadline). */
+  timer: NodeJS.Timeout | null;
+}
+
+/** The fresh `none` takeover state every session is born with. */
+export function freshBrowserTakeoverState(): BrowserTakeoverState {
+  return {
+    status: "none",
+    operationId: null,
+    reason: null,
+    requestedAt: null,
+    requestExpiresAt: null,
+    leaseId: null,
+    claimedBy: null,
+    claimedAt: null,
+    lastInputAt: null,
+    activeMaxExpiresAt: null,
+    disconnectGraceUntil: null,
+    controllerSocketId: null,
+    claimInFlight: false,
+    timer: null,
+  };
+}
+
+/** The uniform answer of `browser.request_takeover` (all four states). */
+export interface BrowserTakeoverRequestResult {
+  operationId: string;
+  status: "waiting_human";
+  /** ISO deadline of the current state (request TTL or active max). */
+  expiresAt: string;
+  sessionId: string;
+}
+
+/** The answer of a successful operator claim. */
+export interface BrowserTakeoverClaimResult {
+  leaseId: string;
+  status: "active";
+  operationId: string | null;
+  /** Epoch ms hard cap of the active takeover (clamped to grantExpiresAt). */
+  activeMaxExpiresAt: number;
+  claimedBy: string;
+}
+
+/**
+ * HITP Phase 1 PR 4: the compact, metadata-only takeover projection the
+ * admin surfaces carry (sessions list, claim/release answers, the
+ * browser.takeover.updated admin event). Never lease ids, input, pixels or
+ * coordinates. `expiresAt` is the ISO deadline of the current state, null
+ * when no deadline applies.
+ */
+export interface BrowserTakeoverAdminProjection {
+  status: BrowserTakeoverStatus;
+  operationId: string | null;
+  reason: string | null;
+  claimedBy: string | null;
+  expiresAt: string | null;
+}
+
+/**
+ * HITP Phase 1 PR 4: the safe admin projection of one live browser session
+ * (`GET /api/browser/sessions`). Metadata only — `urlHost` is a hostname
+ * (never a full URL, query, fragment, token or cookie); the raw
+ * BrowserSession never leaves the service. The route layer adds the
+ * relay-sourced viewerCount to the takeover projection.
+ */
+export interface BrowserSessionAdminProjection {
+  sessionId: string;
+  exclaveId: string;
+  status: BrowserSessionStatus;
+  /** Hostname of the last completed navigation; null when none completed. */
+  urlHost: string | null;
+  /** ISO creation timestamp. */
+  createdAt: string;
+  /** ISO grant expiry (the session lifetime bound). */
+  grantExpiresAt: string;
+  takeover: BrowserTakeoverAdminProjection;
+}
+
 export interface BrowserSession {
   sessionId: string;
   exclaveId: string;
@@ -126,6 +258,11 @@ export interface BrowserSession {
   grantExpiresAt: number;
   /** Phase 1: the session opted into recordVideo (.webm capture). */
   recordVideo: boolean;
+  /**
+   * HITP Phase 1 PR 3: the in-memory takeover state — the single authority
+   * for `none | requested | active`, the lease and the deadline timers.
+   */
+  takeover: BrowserTakeoverState;
   /**
    * Phase 1 persistent profile: the Hub-minted profile id this session is
    * bound to (absent for ephemeral sessions). Locked in the profile
@@ -168,6 +305,14 @@ export interface BrowserServiceDeps {
    * closed with profile_storage_disabled when absent.
    */
   db?: Database;
+  /**
+   * HITP Phase 1 PR 3: the operations plane deps the takeover state machine
+   * drives (operation creation, expiry extension, release decision, cancel,
+   * expiry and failure transitions). Optional so embedders and tests that
+   * never request a takeover keep working; a takeover request without the
+   * plane wired fails closed with server_error.
+   */
+  operations?: OperationsServiceDeps;
   /** Structured lifecycle log sink; defaults to console.log. */
   log?: (entry: Record<string, unknown>) => void;
   /** Called after a session opened/closed so the audit hook can emit rows. */
@@ -607,6 +752,7 @@ export class BrowserService {
         status: "active",
         grantExpiresAt,
         recordVideo,
+        takeover: freshBrowserTakeoverState(),
         ...(profileLock !== null
           ? { profileId: profileLock.id, profileName: profileLock.name }
           : {}),
@@ -761,6 +907,20 @@ export class BrowserService {
   ): Promise<false | { recording: MediaArtifactDescriptor | null; profileSaved: boolean }> {
     const session = this.sessions.get(sessionId);
     if (!session) return false;
+    // HITP Phase 1 PR 3: the takeover cleanup runs SYNCHRONOUSLY before the
+    // first await (the revocation coordinator closes sessions in parallel
+    // with a timeout) — the live state, the deadline timers and the linked
+    // operation are settled before the navigator close is awaited, so no
+    // exit path can leave a live lease or a waiting operation behind. The
+    // navigator context close below destroys the session anyway, so no
+    // separate takeover-state call is needed (navigatorReleased). A grant
+    // expiry expires the linked operation; every other close reason cancels
+    // it (agent close, policy cascade, tunnel teardown, shutdown).
+    if (session.takeover.status !== "none" || session.takeover.operationId !== null) {
+      this.exitTakeover(session, reason === "grant_expired" ? "expired" : "cancelled", {
+        navigatorReleased: true,
+      });
+    }
     this.sessions.delete(sessionId);
     // Round-4 finding 4: a TERMINATED session never saves, even on the
     // agent's explicit close — markTerminated already released the profile
@@ -1099,6 +1259,17 @@ export class BrowserService {
     const session = this.sessions.get(sessionId);
     if (!session || session.status === "terminated") return false;
     session.status = "terminated";
+    // HITP Phase 1 PR 3: a navigator loss fails the linked takeover
+    // operation (navigator_unavailable) and clears the live lease state
+    // synchronously, before the best-effort navigator close below. The
+    // navigator context close destroys the session anyway, so no separate
+    // takeover-state call is needed (navigatorReleased).
+    if (session.takeover.status !== "none" || session.takeover.operationId !== null) {
+      this.exitTakeover(session, "failed", {
+        errorMessage: "Navigator became unavailable; the takeover failed.",
+        navigatorReleased: true,
+      });
+    }
     // Best-effort navigator close: when the navigator is still reachable
     // (e.g. a single op discovered the loss before the health timer), close
     // the context so cookies do not outlive the termination. When the
@@ -1136,16 +1307,764 @@ export class BrowserService {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // HITP Phase 1 PR 3: the takeover state machine
+  // -------------------------------------------------------------------------
+  //
+  // `BrowserSession.takeover` is the single authority for `none | requested |
+  // active`; the linked operations row keeps the generic lifecycle only. Every
+  // deadline is clamped to `session.grantExpiresAt` (never extended). The
+  // public methods are the seams the ops handler (browser.request_takeover)
+  // and the PR 4 operator REST/WS layer call; the exit paths (close,
+  // markTerminated, the deadline timer, the operations.cancel hook) all run
+  // through exitTakeover below.
+
+  /**
+   * The agent-facing takeover request (browser.request_takeover). SYNCHRONOUS
+   * by construction — no await between the state check, the operation creation
+   * and the state mutation — so two concurrent request frames are serialized
+   * by the event loop and at most one operations row exists per session.
+   *
+   * Duplicate semantics (the primary idempotency layer is this in-memory
+   * check; the optional caller idempotencyKey is the secondary layer, passed
+   * to createOperation with the canonical request hash):
+   * - requested/active with an attached operation → the SAME operation is
+   *   returned (no second row);
+   * - active WITHOUT an attached operation (operator-initiated takeover) → a
+   *   new waiting_human operation is ATTACHED to the existing lease (no new
+   *   lease is minted) and expires at activeMaxExpiresAt;
+   * - none → a fresh waiting_human operation is created with
+   *   expires_at = min(now + requestTtl, grantExpiresAt). There is
+   *   deliberately NO permanent session-scoped idempotency key: after a
+   *   previous takeover ends, a fresh request mints a fresh operation (a
+   *   caller-supplied key still dedupes through the operations plane's own
+   *   matrix).
+   */
+  requestTakeover(
+    session: BrowserSession,
+    opts: { reason?: string; idempotencyKey?: string | null } = {},
+  ): BrowserTakeoverRequestResult {
+    const operations = this.deps.operations;
+    if (operations === undefined) {
+      throw new BrowserServiceError(
+        "server_error",
+        "The operations plane is not wired; takeover requests are unavailable.",
+      );
+    }
+    const now = Date.now();
+    if (session.grantExpiresAt <= now) {
+      throw new BrowserServiceError(
+        "session_terminated",
+        BROWSER_ERROR_MESSAGES.session_terminated,
+      );
+    }
+    const t = session.takeover;
+    const reason = opts.reason ?? null;
+    const idempotencyKey = opts.idempotencyKey ?? null;
+
+    // Duplicate while a takeover with an attached operation exists: return
+    // the SAME operation (idempotent).
+    if (t.status !== "none" && t.operationId !== null) {
+      const deadlineMs = t.status === "active" ? t.activeMaxExpiresAt : t.requestExpiresAt;
+      return {
+        operationId: t.operationId,
+        status: "waiting_human",
+        expiresAt: new Date(deadlineMs ?? now).toISOString(),
+        sessionId: session.sessionId,
+      };
+    }
+
+    if (t.status === "active") {
+      // Operator-initiated takeover (no linked operation yet): attach a new
+      // waiting_human operation to the EXISTING active lease — no new leaseId,
+      // claimedBy, claimedAt or activeMaxExpiresAt is minted. The operation
+      // follows the active lease's lifecycle and expires at activeMaxExpiresAt
+      // (already clamped to grantExpiresAt).
+      const expiresAtMs =
+        t.activeMaxExpiresAt ??
+        Math.min(now + BROWSER_TAKEOVER_LIMITS.requestTtlMs, session.grantExpiresAt);
+      const outcome = this.createTakeoverOperation(
+        session,
+        reason,
+        idempotencyKey,
+        expiresAtMs,
+        operations,
+      );
+      if (!outcome.created) {
+        // Idempotent replay of a row that outlives the in-memory state: answer
+        // it without re-attaching (see createTakeoverOperation).
+        return this.takeoverReplayAnswer(session, outcome);
+      }
+      t.operationId = outcome.operation.id;
+      this.emitTakeover(session, "operation_attached", {
+        operationId: outcome.operation.id,
+        ...(reason !== null ? { reason } : {}),
+      });
+      return {
+        operationId: outcome.operation.id,
+        status: "waiting_human",
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        sessionId: session.sessionId,
+      };
+    }
+
+    // none → requested: create the waiting_human operation and arm the
+    // request-TTL deadline, all in this synchronous turn.
+    const requestExpiresAt = Math.min(
+      now + BROWSER_TAKEOVER_LIMITS.requestTtlMs,
+      session.grantExpiresAt,
+    );
+    const outcome = this.createTakeoverOperation(
+      session,
+      reason,
+      idempotencyKey,
+      requestExpiresAt,
+      operations,
+    );
+    if (!outcome.created) {
+      return this.takeoverReplayAnswer(session, outcome);
+    }
+    t.status = "requested";
+    t.operationId = outcome.operation.id;
+    t.reason = reason;
+    t.requestedAt = now;
+    t.requestExpiresAt = requestExpiresAt;
+    this.armTakeoverTimer(session);
+    this.emitTakeover(session, "requested", {
+      operationId: outcome.operation.id,
+      ...(reason !== null ? { reason } : {}),
+      requestExpiresAt,
+    });
+    return {
+      operationId: outcome.operation.id,
+      status: "waiting_human",
+      expiresAt: new Date(requestExpiresAt).toISOString(),
+      sessionId: session.sessionId,
+    };
+  }
+
+  /**
+   * The operator claim (PR 4 REST layer passes the authenticated operator
+   * identity). FAIL-CLOSED order: mint the lease id, call the navigator
+   * takeover-state {active:true} FIRST (recording suppression must be active
+   * before the Hub flips its own state), then RE-CHECK after the await that
+   * the session is still the registered, active, unexpired one — on failure
+   * the lease is rolled back and nothing stays active. A second concurrent
+   * claim answers takeover_already_claimed (the synchronous claimInFlight
+   * guard fires before any await).
+   */
+  async claimTakeover(sessionId: string, operator: string): Promise<BrowserTakeoverClaimResult> {
+    const session = this.sessions.get(sessionId);
+    if (session === undefined) {
+      throw new BrowserServiceError("session_not_found", BROWSER_ERROR_MESSAGES.session_not_found);
+    }
+    if (session.status !== "active" || session.grantExpiresAt <= Date.now()) {
+      throw new BrowserServiceError(
+        "session_terminated",
+        BROWSER_ERROR_MESSAGES.session_terminated,
+      );
+    }
+    const t = session.takeover;
+    if (t.status === "active" || t.claimInFlight) {
+      throw new BrowserServiceError(
+        "takeover_already_claimed",
+        BROWSER_ERROR_MESSAGES.takeover_already_claimed,
+      );
+    }
+    // Synchronous guard before the first await: a second concurrent claim
+    // sees claimInFlight and conflicts instead of minting a second lease.
+    t.claimInFlight = true;
+    const leaseId = `lse_${randomBytes(16).toString("hex")}`;
+    try {
+      await this.deps.navigator.setTakeoverState(sessionId, { active: true });
+    } catch (error) {
+      // Fail closed: the navigator refused — no lease, nothing active.
+      t.claimInFlight = false;
+      throw asBrowserServiceError(error);
+    }
+    // Re-check after the await: the session must still be the registered,
+    // active, unexpired one — a close, termination or grant expiry during the
+    // navigator call wins and nothing is resurrected. A takeover-state reset
+    // during the await (the request TTL expired, the cancel hook ran) does NOT
+    // abort the claim: the operator explicitly claimed, so it completes as an
+    // operator-initiated active takeover with whatever operation is attached
+    // now (possibly none) — the Phase 1 none → active allowance. claimInFlight
+    // stays set across the whole await and is cleared ONLY by this method (on
+    // its error, abort and completion paths) — exitTakeover never clears it,
+    // so a second concurrent claim keeps conflicting even across an exit-path
+    // reset: never two live leases.
+    const stillCurrent =
+      this.sessions.get(sessionId) === session &&
+      session.status === "active" &&
+      session.grantExpiresAt > Date.now();
+    if (!stillCurrent) {
+      t.claimInFlight = false;
+      // Roll back the navigator side best-effort (an unknown_session answer
+      // for an already-closed session is absorbed).
+      void this.deps.navigator.setTakeoverState(sessionId, { active: false }).catch(() => {});
+      throw new BrowserServiceError(
+        "session_terminated",
+        BROWSER_ERROR_MESSAGES.session_terminated,
+      );
+    }
+    // Defense in depth: a live active lease appeared during the await. With
+    // claimInFlight owned solely by this method no second claim can have
+    // started, so this is unreachable in practice — but a live lease is never
+    // overwritten if it ever happens. The navigator side is left alone: the
+    // live lease owns it now. (Re-read through the session reference: the
+    // pre-await guard narrowed `t.status`, but the await can change it.)
+    if (session.takeover.status === "active") {
+      t.claimInFlight = false;
+      throw new BrowserServiceError(
+        "takeover_already_claimed",
+        BROWSER_ERROR_MESSAGES.takeover_already_claimed,
+      );
+    }
+    const claimedAt = Date.now();
+    const activeMaxExpiresAt = Math.min(
+      claimedAt + BROWSER_TAKEOVER_LIMITS.activeMaxMs,
+      session.grantExpiresAt,
+    );
+    const hadRequest = t.status === "requested";
+    t.status = "active";
+    t.leaseId = leaseId;
+    t.claimedBy = operator;
+    t.claimedAt = claimedAt;
+    t.lastInputAt = claimedAt;
+    t.activeMaxExpiresAt = activeMaxExpiresAt;
+    t.disconnectGraceUntil = null;
+    t.claimInFlight = false;
+    this.armTakeoverTimer(session);
+    // Extend the attached operation's expiry to cover the active window —
+    // including an operation attached DURING the navigator await (the state
+    // re-read above sees it). The extension is atomic and non-reviving: an
+    // already-expired row is never resurrected.
+    const operationId = t.operationId;
+    if (operationId !== null && this.deps.operations !== undefined) {
+      extendOperationExpiry(this.deps.operations, operationId, activeMaxExpiresAt);
+    }
+    this.emitTakeover(session, hadRequest ? "claimed" : "claimed_operator_initiated", {
+      ...(operationId !== null ? { operationId } : {}),
+      leaseId,
+      claimedBy: operator,
+      activeMaxExpiresAt,
+    });
+    return { leaseId, status: "active", operationId, activeMaxExpiresAt, claimedBy: operator };
+  }
+
+  /**
+   * The operator release (PR 4 REST layer passes the authenticated operator
+   * identity and the lease id). The navigator takeover-state {active:false}
+   * (stuck-input release) is attempted first, BEST-EFFORT: the local release
+   * must complete even when the navigator is unreachable — keeping the agent
+   * locked out would wedge the session, so the local control release always
+   * wins (fail-closed locally). After the await the lease is re-validated (a
+   * timeout or close during the call already ended the takeover) and the
+   * attached operation is RE-READ — an agent request may have attached one to
+   * this lease during the navigator call. The linked operation transitions
+   * waiting_human → ready via decideOperation (60 s claim window); an
+   * already-terminal row still releases control.
+   */
+  async releaseTakeover(
+    leaseId: string,
+    operator: string,
+  ): Promise<{ released: true; operationId: string | null }> {
+    const session = this.findSessionByLease(leaseId);
+    if (session === undefined) {
+      throw new BrowserServiceError(
+        "takeover_not_active",
+        BROWSER_ERROR_MESSAGES.takeover_not_active,
+      );
+    }
+    // Captured before the await for the early-return answer below (another
+    // exit path already transitioned the row this lease carried).
+    const operationId = session.takeover.operationId;
+    const claimedBy = session.takeover.claimedBy;
+    try {
+      await this.deps.navigator.setTakeoverState(session.sessionId, { active: false });
+    } catch (error) {
+      this.log({
+        ts: new Date().toISOString(),
+        event: "session.takeover_navigator_release_failed",
+        sessionId: session.sessionId,
+        leaseId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    // Re-check after the await: the lease must still be the live active one.
+    if (
+      this.sessions.get(session.sessionId) !== session ||
+      session.takeover.status !== "active" ||
+      session.takeover.leaseId !== leaseId
+    ) {
+      // Another exit path already ended the takeover; nothing left to release.
+      return { released: true, operationId };
+    }
+    // Re-read the attached operation AFTER the await: an agent request may
+    // have attached one to this lease while the navigator call was in flight
+    // (an operator-initiated active takeover carries none) — that row is what
+    // this release transitions to ready, so the answer must name it.
+    const currentOperationId = session.takeover.operationId;
+    this.exitTakeover(session, "released", {
+      actor: operator || claimedBy || "operator",
+      navigatorReleased: true,
+    });
+    return { released: true, operationId: currentOperationId };
+  }
+
+  /**
+   * PR 4 operator-input relay seam: marks operator input on the active lease
+   * (the idle-timeout baseline) and re-arms the deadline timer. Answers false
+   * when the lease is not the live active one.
+   */
+  recordTakeoverInput(sessionId: string, leaseId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    if (session === undefined) return false;
+    const t = session.takeover;
+    if (t.status !== "active" || t.leaseId !== leaseId) return false;
+    t.lastInputAt = Date.now();
+    this.touch(session);
+    this.armTakeoverTimer(session);
+    return true;
+  }
+
+  /**
+   * PR 4 controller-disconnect seam: starts the disconnect grace (clamped by
+   * the active max and the grant). The lease expires when the grace elapses
+   * unless the same operator resumes it.
+   */
+  startTakeoverDisconnectGrace(leaseId: string): boolean {
+    const session = this.findSessionByLease(leaseId);
+    if (session === undefined) return false;
+    const t = session.takeover;
+    const now = Date.now();
+    t.disconnectGraceUntil = Math.min(
+      now + BROWSER_TAKEOVER_LIMITS.disconnectGraceMs,
+      t.activeMaxExpiresAt ?? now + BROWSER_TAKEOVER_LIMITS.disconnectGraceMs,
+      session.grantExpiresAt,
+    );
+    this.armTakeoverTimer(session);
+    this.emitTakeover(session, "disconnect_grace_started", { leaseId });
+    return true;
+  }
+
+  /** PR 4 controller-reconnect seam: the same operator resumed the lease. */
+  resumeTakeoverDisconnect(leaseId: string): boolean {
+    const session = this.findSessionByLease(leaseId);
+    if (session === undefined) return false;
+    session.takeover.disconnectGraceUntil = null;
+    this.armTakeoverTimer(session);
+    this.emitTakeover(session, "disconnect_grace_resumed", { leaseId });
+    return true;
+  }
+
+  /**
+   * The operations.cancel hook (wired by the composition root): the wire
+   * cancel already transitioned the row to `cancelled`; this clears the live
+   * takeover state, timers and the navigator side WITHOUT re-transitioning
+   * the row (no recursion into the operations plane).
+   */
+  releaseTakeoverForCancelledOperation(operationId: string): void {
+    for (const session of this.sessions.values()) {
+      if (session.takeover.operationId === operationId && session.takeover.status !== "none") {
+        this.exitTakeover(session, "cancelled", { skipOperationTransition: true });
+        return;
+      }
+    }
+  }
+
+  /** Introspection seam (PR 4 routes/tests): the live takeover state. */
+  getTakeover(sessionId: string): BrowserTakeoverState | null {
+    return this.sessions.get(sessionId)?.takeover ?? null;
+  }
+
+  /**
+   * HITP Phase 1 PR 4: the number of sessions with an ACTIVE operator
+   * takeover — the count the admin snapshot carries (wired by the
+   * composition root through the hub's generic source port).
+   */
+  activeTakeoverCount(): number {
+    let count = 0;
+    for (const session of this.sessions.values()) {
+      if (session.takeover.status === "active") count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * HITP Phase 1 PR 4: the safe admin projection of every live browser
+   * session for `GET /api/browser/sessions`. Metadata ONLY — the raw
+   * BrowserSession (grant material, hub session binding, timers) never
+   * leaves the service:
+   * - `urlHost` is the hostname of the last completed navigation
+   *   (session.currentHost is recorded through ops.ts urlHost(), which
+   *   returns parsed.hostname only) — never a full URL, query, fragment,
+   *   token or cookie;
+   * - the takeover projection carries status/operationId/reason/claimedBy
+   *   and the current state's ISO deadline — never lease ids, input,
+   *   pixels or coordinates (the viewerCount is added by the route layer
+   *   from the live relay's accessor).
+   */
+  listAdminProjections(): BrowserSessionAdminProjection[] {
+    const projections: BrowserSessionAdminProjection[] = [];
+    for (const session of this.sessions.values()) {
+      if (session.status !== "active") continue;
+      projections.push({
+        sessionId: session.sessionId,
+        exclaveId: session.exclaveId,
+        status: session.status,
+        urlHost: session.currentHost,
+        createdAt: new Date(session.createdAt).toISOString(),
+        grantExpiresAt: new Date(session.grantExpiresAt).toISOString(),
+        takeover: this.takeoverProjection(session),
+      });
+    }
+    return projections;
+  }
+
+  /**
+   * The compact takeover projection shared by the sessions list, the claim/
+   * release answers and the admin event broadcast. `expiresAt` is the ISO
+   * deadline of the CURRENT state (request TTL while requested; the
+   * disconnect grace while it runs, else the active max while active; null
+   * when no deadline applies).
+   */
+  takeoverProjection(session: BrowserSession): BrowserTakeoverAdminProjection {
+    const t = session.takeover;
+    let expiresAtMs: number | null = null;
+    if (t.status === "requested") {
+      expiresAtMs = t.requestExpiresAt;
+    } else if (t.status === "active") {
+      expiresAtMs = t.disconnectGraceUntil ?? t.activeMaxExpiresAt;
+    }
+    return {
+      status: t.status,
+      operationId: t.operationId,
+      reason: t.reason,
+      claimedBy: t.claimedBy,
+      expiresAt: expiresAtMs === null ? null : new Date(expiresAtMs).toISOString(),
+    };
+  }
+
+  /**
+   * The takeover projection of one session by id (the live relay and the
+   * composition-root admin-event hook hold session ids, not session
+   * objects). Null when the session is unknown.
+   */
+  takeoverProjectionFor(sessionId: string): BrowserTakeoverAdminProjection | null {
+    const session = this.sessions.get(sessionId);
+    return session === undefined ? null : this.takeoverProjection(session);
+  }
+
+  /** Creates the linked browser.takeover operation (generic lifecycle only). */
+  private createTakeoverOperation(
+    session: BrowserSession,
+    reason: string | null,
+    idempotencyKey: string | null,
+    expiresAtMs: number,
+    operations: OperationsServiceDeps,
+  ): CreateOperationOutcome {
+    const now = Date.now();
+    const outcome = createOperation(operations, {
+      exclaveId: session.exclaveId,
+      sessionId: session.hubSessionId,
+      kind: "browser.takeover",
+      requiresApproval: false,
+      ...(idempotencyKey !== null ? { idempotencyKey } : {}),
+      requestPayload: {
+        sessionId: session.sessionId,
+        ...(reason !== null ? { reason } : {}),
+      },
+      summary: `Operator takeover requested for browser session ${session.sessionId}`.slice(
+        0,
+        OPERATION_LIMITS.maxSummaryLength,
+      ),
+      details: {
+        sessionId: session.sessionId,
+        ...(reason !== null ? { reason } : {}),
+      },
+      initialStatus: "waiting_human",
+      waitTtlMs: Math.max(1, expiresAtMs - now),
+    });
+    if (!outcome.created) {
+      // Idempotent replay through the operations plane's own matrix. A row
+      // still waiting_human is answered as-is; any other active status (ready
+      // — the operator already released) is a conflict, never re-attached to
+      // a fresh takeover. Terminal rows already threw inside createOperation.
+      if (outcome.operation.status !== "waiting_human") {
+        throw new OperationsError(
+          "operation_conflict",
+          "The takeover operation already left the waiting state; wait for it with wait_for_operation.",
+          { operationId: outcome.operation.id, status: outcome.operation.status },
+        );
+      }
+      return outcome;
+    }
+    // createOperation clamps waitTtlMs into [30 s, 30 min]; when the grant
+    // bound sits below that floor the row's expires_at would overshoot the
+    // takeover deadline — clamp it back down through the same atomic,
+    // non-reviving extension so the row never outlives the session grant.
+    const rowExpiryMs =
+      outcome.operation.expires_at === null ? null : Date.parse(outcome.operation.expires_at);
+    if (rowExpiryMs !== null && rowExpiryMs > expiresAtMs) {
+      extendOperationExpiry(operations, outcome.operation.id, expiresAtMs);
+    }
+    // The adapter emits operation.created itself, AFTER the creation
+    // transaction committed.
+    emitOperationCreated(operations, outcome.operation);
+    return outcome;
+  }
+
+  /** The uniform answer for an idempotent replay of a still-waiting row. */
+  private takeoverReplayAnswer(
+    session: BrowserSession,
+    outcome: CreateOperationOutcome,
+  ): BrowserTakeoverRequestResult {
+    return {
+      operationId: outcome.operation.id,
+      status: "waiting_human",
+      expiresAt: outcome.operation.expires_at ?? new Date(session.grantExpiresAt).toISOString(),
+      sessionId: session.sessionId,
+    };
+  }
+
+  /** The session holding one active lease, when any. */
+  private findSessionByLease(leaseId: string): BrowserSession | undefined {
+    for (const session of this.sessions.values()) {
+      if (session.takeover.status === "active" && session.takeover.leaseId === leaseId) {
+        return session;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Arms the single per-session deadline timer at the EARLIEST pending
+   * deadline (the grant bound always participates; the request TTL while
+   * requested; the disconnect grace, active max and idle deadline while
+   * active). One timer per session keeps the timer count bounded; the callback
+   * re-evaluates every deadline and re-arms.
+   */
+  private armTakeoverTimer(session: BrowserSession): void {
+    const t = session.takeover;
+    if (t.timer !== null) {
+      clearTimeout(t.timer);
+      t.timer = null;
+    }
+    if (t.status === "none") return;
+    const now = Date.now();
+    const deadlines: number[] = [session.grantExpiresAt];
+    if (t.status === "requested" && t.requestExpiresAt !== null) {
+      deadlines.push(t.requestExpiresAt);
+    }
+    if (t.status === "active") {
+      if (t.disconnectGraceUntil !== null) deadlines.push(t.disconnectGraceUntil);
+      if (t.activeMaxExpiresAt !== null) deadlines.push(t.activeMaxExpiresAt);
+      if (t.lastInputAt !== null) {
+        deadlines.push(t.lastInputAt + BROWSER_TAKEOVER_LIMITS.activeIdleMs);
+      }
+    }
+    const next = Math.min(...deadlines);
+    const timer = setTimeout(
+      () => {
+        t.timer = null;
+        this.onTakeoverTimer(session);
+      },
+      Math.max(1, next - now),
+    );
+    timer.unref?.();
+    t.timer = timer;
+  }
+
+  /** The deadline-timer callback: enforces every takeover deadline. */
+  private onTakeoverTimer(session: BrowserSession): void {
+    // Defensive: a session removed without takeover cleanup never fires.
+    if (this.sessions.get(session.sessionId) !== session) return;
+    const t = session.takeover;
+    if (t.status === "none") return;
+    const now = Date.now();
+    // The grant bound is always enforced — it closes the session, whose close
+    // runs the takeover cleanup with the expired transition.
+    if (session.grantExpiresAt <= now) {
+      void this.close(session.sessionId, "grant_expired").catch(() => {});
+      return;
+    }
+    if (t.status === "requested" && t.requestExpiresAt !== null && now >= t.requestExpiresAt) {
+      this.exitTakeover(session, "expired");
+      return;
+    }
+    if (t.status === "active") {
+      if (t.disconnectGraceUntil !== null && now >= t.disconnectGraceUntil) {
+        this.exitTakeover(session, "expired");
+        return;
+      }
+      if (t.activeMaxExpiresAt !== null && now >= t.activeMaxExpiresAt) {
+        this.exitTakeover(session, "expired");
+        return;
+      }
+      if (t.lastInputAt !== null && now - t.lastInputAt >= BROWSER_TAKEOVER_LIMITS.activeIdleMs) {
+        this.exitTakeover(session, "expired");
+        return;
+      }
+    }
+    this.armTakeoverTimer(session);
+  }
+
+  /**
+   * The single exit path every takeover ending runs through: clears the live
+   * state and the deadline timer SYNCHRONOUSLY, releases the navigator side
+   * best-effort (unless the caller already did or the context is being
+   * destroyed anyway), transitions the linked operation per the exit reason
+   * and emits metadata-only lifecycle log. Idempotent — a second call on an
+   * already-cleared state is a no-op.
+   *
+   * Operation transitions: released → ready (decideOperation approve, 60 s
+   * claim window); expired → expired (force, waking waiters); cancelled →
+   * cancelled (scoped cancel); failed → failed (navigator unavailable).
+   */
+  private exitTakeover(
+    session: BrowserSession,
+    transition: "released" | "expired" | "cancelled" | "failed",
+    opts: {
+      actor?: string;
+      errorMessage?: string;
+      skipOperationTransition?: boolean;
+      navigatorReleased?: boolean;
+    } = {},
+  ): void {
+    const t = session.takeover;
+    if (t.status === "none" && t.operationId === null) return;
+    const operationId = t.operationId;
+    const leaseId = t.leaseId;
+    const claimedBy = t.claimedBy;
+    const wasActive = t.status === "active";
+    // Clear the live state and the timer synchronously, before any await —
+    // IN PLACE, so a claim holding this state object across its navigator
+    // await sees the reset operationId/leaseId. Per the claim's design that
+    // reset does not abort it: the operator explicitly claimed, so the claim
+    // completes as an operator-initiated active takeover (or aborts honestly
+    // when the session itself became invalid) — never two live leases.
+    // claimInFlight is deliberately NOT cleared here: it is owned solely by
+    // claimTakeover, which clears it on its own error, abort and completion
+    // paths. That ownership is what keeps a second concurrent claim
+    // conflicting (takeover_already_claimed) while the first claim is still
+    // awaiting the navigator, even across an exit-path reset.
+    if (t.timer !== null) {
+      clearTimeout(t.timer);
+    }
+    t.status = "none";
+    t.operationId = null;
+    t.reason = null;
+    t.requestedAt = null;
+    t.requestExpiresAt = null;
+    t.leaseId = null;
+    t.claimedBy = null;
+    t.claimedAt = null;
+    t.lastInputAt = null;
+    t.activeMaxExpiresAt = null;
+    t.disconnectGraceUntil = null;
+    t.controllerSocketId = null;
+    t.timer = null;
+    // Best-effort navigator release for the paths that keep the session (and
+    // its navigator context) alive — timeouts, the cancel hook. Close and
+    // termination paths destroy the context anyway (navigatorReleased).
+    if (wasActive && opts.navigatorReleased !== true) {
+      void this.deps.navigator
+        .setTakeoverState(session.sessionId, { active: false })
+        .catch((error: unknown) => {
+          this.log({
+            ts: new Date().toISOString(),
+            event: "session.takeover_navigator_release_failed",
+            sessionId: session.sessionId,
+            ...(leaseId !== null ? { leaseId } : {}),
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+    }
+    // The linked operation transition (skipped when the wire cancel already
+    // transitioned the row, or when the operations plane is not wired).
+    const operations = this.deps.operations;
+    if (operationId !== null && operations !== undefined && opts.skipOperationTransition !== true) {
+      try {
+        switch (transition) {
+          case "released":
+            // waiting_human → ready with the 60 s claim window; an
+            // already-terminal row still releases control (the throw is
+            // absorbed and logged).
+            decideOperation(operations, {
+              operationId,
+              decision: "approve",
+              actor: opts.actor ?? claimedBy ?? "operator",
+              note: null,
+            });
+            break;
+          case "expired":
+            expireOperationNow(operations, operationId);
+            break;
+          case "cancelled":
+            handleOperationsCancel(operations, session.exclaveId, operationId);
+            break;
+          case "failed":
+            failOperation(
+              operations,
+              operationId,
+              OPERATION_STAMPED_ERROR_CODES.failed,
+              opts.errorMessage ?? "The takeover failed.",
+            );
+            break;
+        }
+      } catch (error) {
+        // The row already left the transitionable state (expired, terminal,
+        // raced) — the live state is cleared regardless; log metadata only.
+        this.log({
+          ts: new Date().toISOString(),
+          event: "session.takeover_operation_transition_failed",
+          sessionId: session.sessionId,
+          operationId,
+          transition,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    // The session stays usable after a takeover ends (except the close paths,
+    // which delete it right after) — restart its idle countdown.
+    this.touch(session);
+    this.emitTakeover(session, transition, {
+      ...(operationId !== null ? { operationId } : {}),
+      ...(leaseId !== null ? { leaseId } : {}),
+      ...(claimedBy !== null ? { claimedBy } : {}),
+    });
+  }
+
+  /**
+   * Metadata-only takeover lifecycle log: sessionId, operationId, leaseId,
+   * operator, transition, reason and timestamps — NEVER input, pixels,
+   * coordinates, typed text, tickets or secrets.
+   */
+  private emitTakeover(
+    session: BrowserSession,
+    transition: string,
+    detail: Record<string, unknown>,
+  ): void {
+    this.emit("session.takeover", session, { transition, ...detail });
+  }
+
   private sweepIdle(): void {
     const now = Date.now();
     const idleMs = this.deps.config.browserSessionIdleMs;
     for (const session of [...this.sessions.values()]) {
       // grantExpiresAt is the session lifetime bound — an expired grant
-      // terminates the session regardless of activity.
+      // terminates the session regardless of activity (and the close runs
+      // the takeover cleanup with the expired transition).
       if (session.grantExpiresAt <= now) {
         void this.close(session.sessionId, "grant_expired");
         continue;
       }
+      // HITP Phase 1 PR 3: idle-eviction PAUSES while a takeover holds the
+      // session — the takeover's own deadlines (request TTL, active idle,
+      // active max, disconnect grace) govern it instead. The grant bound
+      // above is still enforced and never extended.
+      if (session.takeover.status !== "none") continue;
       if (now - session.lastActivity > idleMs) {
         void this.close(session.sessionId, "idle timeout");
       }
@@ -1331,7 +2250,7 @@ function sessionCapDetails(
 export function asBrowserServiceError(error: unknown): BrowserServiceError {
   if (error instanceof BrowserServiceError) return error;
   if (error instanceof NavigatorError) {
-    const mapped = NAVIGATOR_ERROR_CODE_MAP[error.code];
+    const mapped = lookupNavigatorHubCode(error.code);
     if (mapped !== undefined) {
       return new BrowserServiceError(mapped, BROWSER_ERROR_MESSAGES[mapped]);
     }

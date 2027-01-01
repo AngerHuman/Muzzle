@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DB_SCHEMA_VERSION, openDatabase } from "./db";
@@ -529,6 +529,30 @@ describe("migrateSourceKindsTable", () => {
 });
 
 describe("schema version stamp", () => {
+  test("a future-stamped database is refused before any write (downgrade guard)", () => {
+    // e2e/db-downgrade.e2e.ts pins the same guard against a real older
+    // binary at the release/E2E gate; this unit test pins the Hub-side
+    // half: the exact stable refusal message and a byte-identical file.
+    const futureVersion = DB_SCHEMA_VERSION + 1;
+    const path = join(tempDir(), "future.db");
+    const newer = new Database(path);
+    try {
+      newer.exec(`PRAGMA user_version = ${futureVersion}`);
+      newer.exec("CREATE TABLE sentinel (id TEXT PRIMARY KEY)");
+      newer.exec("INSERT INTO sentinel VALUES ('untouched')");
+    } finally {
+      newer.close();
+    }
+    const before = readFileSync(path);
+
+    expect(() => openDatabase(path)).toThrow(
+      `Refusing to open database: schema version ${futureVersion} is newer than supported version ${DB_SCHEMA_VERSION} (downgrade not supported)`,
+    );
+    // The guard reads the stamp before any pragma or migration that could
+    // write: the file is exactly what the "newer binary" left.
+    expect(readFileSync(path)).toEqual(before);
+  });
+
   test("stamps fresh and upgraded databases with DB_SCHEMA_VERSION", () => {
     expect(DB_SCHEMA_VERSION).toBe(3);
 

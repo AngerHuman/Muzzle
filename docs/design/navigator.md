@@ -326,8 +326,9 @@ sized against the compose navigator `mem_limit` (default `8g`, override with
 `@muzzle/protocol/vocabulary` (`navigatorMemoryBytes`): worst-case 2 GB per
 Camoucat+Firefox session x the cap + 2 GB runtime headroom — cap 3 => 8g,
 cap 4 => 10g — so the defaults cannot OOM-kill the navigator and every
-session at once. `scripts/check-compose.ts` (CI: `bun run check:compose`)
-asserts the rendered compose limits match this formula.
+session at once. `scripts/generate-compose.ts` (CI: `bun run check:compose`)
+renders the compose default from this formula and fails when the checked-in
+file drifts from its template.
 
 Because a live session holds page state (cookies, filled credentials) that
 was resolved under the policy and credentials in effect at open time, any
@@ -562,7 +563,7 @@ Reconciliation covers what the synchronous tombstone cannot reach:
   target-type check), so no navigator operation can navigate between
   validation and fill, and a page-initiated navigation fails the second
   check closed.
-- **Container hardening**: `shm_size` (default `1gb`, override
+- **Container hardening**: `shm_size` (default `1g`, override
   `MUZZLE_NAVIGATOR_SHM_SIZE` — Firefox breaks with the 64m default),
   `mem_limit` (default `8g`, override `MUZZLE_NAVIGATOR_MEM_LIMIT` — derived
   from `MUZZLE_BROWSER_MAX_SESSIONS` via the shared `navigatorMemoryBytes`
@@ -572,7 +573,7 @@ Reconciliation covers what the synchronous tombstone cannot reach:
   (default `512`, override `MUZZLE_NAVIGATOR_PIDS_LIMIT`), `cap_drop: ALL`
   (only NET_ADMIN survives for the entrypoint), `security_opt:
   no-new-privileges`, `read_only: true` on the navigator service. The
-  defaults and the formula are enforced in CI by `scripts/check-compose.ts`
+  defaults and the formula are enforced in CI by `scripts/generate-compose.ts`
   (`bun run check:compose`).
 - **Read-only cache/fpgen mounts**: the Camoucat cache and fpgen
   model are mounted `:ro` (kernel-enforced EROFS). Writable runtime paths

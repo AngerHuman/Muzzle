@@ -9,7 +9,13 @@ import {
   type OperationKind,
   type OperationStatus,
 } from "@muzzle/protocol/operations";
-import { OPS_METHOD_NAMES } from "@muzzle/protocol/vocabulary";
+import { SUDO_POLICIES } from "@muzzle/protocol/sudo";
+import {
+  OP_STATUSES,
+  OPS_METHOD_NAMES,
+  REFRESH_MODES,
+  SECRET_EXCLAVE_SCOPES,
+} from "@muzzle/protocol/vocabulary";
 import { openDatabase } from "../src/core/db";
 import { UPDATE_OPS_METHODS } from "../src/features/exclaves/update-ops";
 import {
@@ -160,6 +166,72 @@ describe("schema/protocol status parity (SSOT-05)", () => {
       } else {
         expect(row.status).toBe(status);
       }
+    }
+  });
+});
+
+describe("schema/protocol CHECK parity (CR22-02)", () => {
+  // The remaining fresh-schema CHECK enums are DERIVED from the protocol
+  // constants (db.ts sqlStringList placeholders in sql/*.sql), so the rendered
+  // DDL cannot drift from the runtime vocabularies. Same pattern as SSOT-05:
+  // read sqlite_master and check each CHECK list against its protocol owner.
+  function tableSql(db: Database, table: string): string {
+    const row = db
+      .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(table) as { sql: string };
+    return row.sql;
+  }
+
+  test("ops_log.status CHECK lists exactly OP_STATUSES", () => {
+    const db = openDatabase(":memory:");
+    const expected = OP_STATUSES.map((status) => `'${status}'`).join(",");
+    expect(tableSql(db, "ops_log")).toContain(`CHECK (status IN (${expected}))`);
+  });
+
+  test("secret_sources.refresh_mode CHECK keeps the pre-CR22 byte order and the REFRESH_MODES member set", () => {
+    const db = openDatabase(":memory:");
+    const sql = tableSql(db, "secret_sources");
+    // Byte-exact pre-CR22 rendering: the IN-list member order ('op','cache')
+    // is preserved even though the member set is derived from REFRESH_MODES
+    // (whose array order is cache-first) — the rendered DDL does not change.
+    expect(sql).toContain("CHECK (refresh_mode IN ('op','cache'))");
+    // The member set still matches the protocol constant exactly, so a mode
+    // added to REFRESH_MODES lands in the CHECK automatically.
+    const match = /CHECK \(refresh_mode IN \(([^)]*)\)\)/.exec(sql);
+    expect(match).not.toBeNull();
+    const members = (match?.[1] ?? "").split(",").map((token) => token.trim().slice(1, -1));
+    expect([...members].sort()).toEqual([...REFRESH_MODES].sort());
+  });
+
+  test("secrets.exclave_scope CHECK lists exactly SECRET_EXCLAVE_SCOPES", () => {
+    const db = openDatabase(":memory:");
+    const expected = SECRET_EXCLAVE_SCOPES.map((scope) => `'${scope}'`).join(",");
+    expect(tableSql(db, "secrets")).toContain(`CHECK (exclave_scope IN (${expected}))`);
+  });
+
+  test("exclaves.sudo_policy CHECK lists exactly SUDO_POLICIES", () => {
+    const db = openDatabase(":memory:");
+    const expected = SUDO_POLICIES.map((policy) => `'${policy}'`).join(",");
+    expect(tableSql(db, "exclaves")).toContain(`CHECK (sudo_policy IN (${expected}))`);
+  });
+
+  test("the derived CHECK constraints enforce their protocol vocabularies", () => {
+    const db = openDatabase(":memory:");
+    // ops_log rejects a status outside OP_STATUSES (the CHECK is live, not decorative).
+    expect(() =>
+      db
+        .query(
+          `INSERT INTO ops_log (ts, exclave_id, status, duration_ms) VALUES (?, ?, 'bogus', 0)`,
+        )
+        .run(CREATED, EXCLAVE_A),
+    ).toThrow();
+    // …and accepts every protocol status.
+    for (const status of OP_STATUSES) {
+      db.query(`INSERT INTO ops_log (ts, exclave_id, status, duration_ms) VALUES (?, ?, ?, 0)`).run(
+        CREATED,
+        EXCLAVE_A,
+        status,
+      );
     }
   });
 });

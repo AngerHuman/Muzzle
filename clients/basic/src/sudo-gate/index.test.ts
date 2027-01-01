@@ -325,9 +325,7 @@ const INSTALLED_BYTES = "installed-execd\n";
  */
 function installedFixture(): { root: string; paths: SudoGatePaths; target: string } {
   const { root, paths } = hostFixture();
-  const target = homeBinary(paths);
-  mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, "binary-v2");
+  const target = stagedTarget(paths);
   mkdirSync(dirname(paths.execdBinary), { recursive: true });
   writeFileSync(paths.execdBinary, INSTALLED_BYTES);
   mkdirSync(dirname(paths.grantKeys), { recursive: true });
@@ -352,6 +350,20 @@ const PROBE_OK = {
   },
 };
 
+/** The refused probe answer the download-flow tests serve. */
+const PROBE_REFUSED: ExecResult = {
+  status: 1,
+  stdout: '{"ok":false,"reason":"unused"}\n',
+  stderr: "",
+};
+
+/** The successful probe answer as an exec result, ready for `fakeHostExec`. */
+const PROBE_OK_RESULT: ExecResult = {
+  status: 0,
+  stdout: `${JSON.stringify(PROBE_OK)}\n`,
+  stderr: "",
+};
+
 /**
  * A fake `exec` for the two commands these tests are about: the installed
  * binary's `--version` and the agent-uid probe. Everything else (systemctl,
@@ -374,6 +386,44 @@ function fakeHostExec(options: { version?: string; probe: ExecResult }): ExecFn 
 /** The probe argv, i.e. every call that carries `--probe`. */
 function probeCalls(exec: ExecFn): string[][] {
   return callsOf(exec).filter((call) => call.includes("--probe"));
+}
+
+/**
+ * Stage the candidate agent binary at `homeBinary(paths)` with the standard
+ * "binary-v2" bytes — the prelude repeated across the download tests. Tests
+ * that stage different bytes or extra files keep their handwritten setup.
+ */
+function stagedTarget(paths: SudoGatePaths): string {
+  const target = homeBinary(paths);
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, "binary-v2");
+  return target;
+}
+
+/**
+ * The standard download-flow deps — the host `paths`, root uid, `CONFIG`,
+ * the candidate `binaryPath`, a root-owned stat and a log capturing into
+ * `lines` (a no-op when omitted).
+ * Call sites spread this first and then add the seams that vary (`exec`,
+ * `fetch`, `mintDownloadToken`, `exists`, or a deliberately different
+ * `config`/`stat`/`getuid`/`log`), which win over the standard values, so
+ * tests keep direct access to `paths`, `lines`, `exec`, the fetch URLs and
+ * the mint calls for their assertions. Production treats an ABSENT dep as
+ * "fall back to the real default" (stderr log, real filesystem, process
+ * uid), so the standard prefix is filled per call site rather than inside
+ * `runGate`; early-refusal tests that deliberately omit seams keep their
+ * handwritten deps, and `runGate` remains the single wrapper injecting the
+ * test signature verifier.
+ */
+function standardDeps(paths: SudoGatePaths, binaryPath: string, lines?: string[]): SudoGateDeps {
+  return {
+    paths,
+    getuid: () => 0,
+    config: CONFIG,
+    binaryPath,
+    stat: rootOwnedStat(),
+    log: (line: string) => lines?.push(line),
+  };
 }
 
 describe("the hub URL scheme gate (T14 local outbound policy)", () => {
@@ -609,13 +659,9 @@ describe("runSudoGate", () => {
     const lines: string[] = [];
     try {
       const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-        paths,
-        getuid: () => 0,
+        ...standardDeps(paths, source, lines),
         config: { ...CONFIG, clientCert: undefined, clientKey: undefined },
-        binaryPath: source,
-        stat: rootOwnedStat(),
         exec: fakeExec({}),
-        log: (line) => lines.push(line),
       });
       expect(code).toBe(1);
     } finally {
@@ -641,12 +687,7 @@ describe("runSudoGate", () => {
     const lines: string[] = [];
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001", "--execd-file", "/x"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: source,
-      stat: rootOwnedStat(),
-      log: (line) => lines.push(line),
+      ...standardDeps(paths, source, lines),
       exec: fakeExec({}),
     });
 
@@ -665,10 +706,7 @@ describe("runSudoGate", () => {
     const lines: string[] = [];
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: source,
+      ...standardDeps(paths, source, lines),
       // Every component is world-writable: the classic /tmp download.
       stat: (path) => ({
         isDirectory: () => !path.endsWith("muzzle-mcp"),
@@ -676,7 +714,6 @@ describe("runSudoGate", () => {
         uid: 0,
         mode: path.endsWith("muzzle-mcp") ? 0o100666 : 0o40777,
       }),
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(1);
@@ -697,17 +734,13 @@ describe("runSudoGate", () => {
     const lines: string[] = [];
 
     await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: source,
+      ...standardDeps(paths, source, lines),
       // The source chain is trusted; the runtime dir is 0777 and root-owned.
       stat: (path) =>
         path === runtimeDir
           ? { isDirectory: () => true, isFile: () => false, uid: 0, mode: 0o40777 }
           : rootOwnedStat()(path),
       exec: fakeExec({}),
-      log: (line) => lines.push(line),
     });
 
     expect(lines.join("\n")).toContain(`  runtime           ${runtimeDir}/muzzle-mcp`);
@@ -726,20 +759,13 @@ describe("runSudoGate", () => {
     const exec = fakeExec({ active: false });
     const { fetch: fetchFn, urls, authorizations } = fakeFetch();
     const mint = fakeMint();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
+    const target = stagedTarget(paths);
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target, lines),
       exec,
       fetch: fetchFn,
       mintDownloadToken: mint.mintDownloadToken,
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(0);
@@ -801,9 +827,7 @@ describe("runSudoGate", () => {
 
   test("a downgrade is refused unless --force-downgrade", async () => {
     const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
+    const target = stagedTarget(paths);
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
     writeFileSync(paths.execdBinary, "old");
     const lines: string[] = [];
@@ -819,15 +843,11 @@ describe("runSudoGate", () => {
     };
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
+      ...standardDeps(paths, target, lines),
       config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
-      binaryPath: target,
-      stat: rootOwnedStat(),
       exec: execWithStaged,
       fetch: fakeFetch().fetch,
       mintDownloadToken: fakeMint().mintDownloadToken,
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(1);
@@ -838,24 +858,17 @@ describe("runSudoGate", () => {
 
   test("a miscalculated sha256 aborts before anything is installed", async () => {
     const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
+    const target = stagedTarget(paths);
     const lines: string[] = [];
     // The header names a digest the served bytes do not have; the mint agrees
     // with the header, so it is the bytes-vs-header check that fires.
     const { fetch: fetchFn } = fakeFetch({ headerSha256: "0".repeat(64) });
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target, lines),
       exec: fakeExec({}),
       fetch: fetchFn,
       mintDownloadToken: fakeMint({ sha256: "0".repeat(64) }).mintDownloadToken,
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(1);
@@ -865,9 +878,7 @@ describe("runSudoGate", () => {
 
   test("a download header that disagrees with the minted sha256 is refused", async () => {
     const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
+    const target = stagedTarget(paths);
     const lines: string[] = [];
     // The mint promised one digest over mTLS; the HTTPS response names
     // another. The artifact is pinned to the mint, so the run refuses before
@@ -876,15 +887,10 @@ describe("runSudoGate", () => {
     const { fetch: fetchFn } = fakeFetch();
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target, lines),
       exec: fakeExec({}),
       fetch: fetchFn,
       mintDownloadToken: fakeMint({ sha256: "b".repeat(64) }).mintDownloadToken,
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(1);
@@ -894,9 +900,7 @@ describe("runSudoGate", () => {
 
   test("an existing grant-keys.json is kept and never re-fetched", async () => {
     const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
+    const target = stagedTarget(paths);
     mkdirSync(dirname(paths.grantKeys), { recursive: true });
     const existing = JSON.stringify({
       v: 1,
@@ -906,15 +910,10 @@ describe("runSudoGate", () => {
     const { fetch: fetchFn, urls } = fakeFetch();
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target),
       exec: fakeExec({}),
       fetch: fetchFn,
       mintDownloadToken: fakeMint().mintDownloadToken,
-      log: () => {},
     });
 
     expect(code).toBe(0);
@@ -970,9 +969,7 @@ describe("runSudoGate", () => {
     // "unchanged" and never restart the daemon while the on-disk image
     // changed under it — the SHA-256 byte comparison catches it.
     const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
+    const target = stagedTarget(paths);
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
     writeFileSync(paths.execdBinary, "old-bytes");
     mkdirSync(dirname(paths.unit), { recursive: true });
@@ -984,15 +981,11 @@ describe("runSudoGate", () => {
     const lines: string[] = [];
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
+      ...standardDeps(paths, target, lines),
       config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
-      binaryPath: target,
-      stat: rootOwnedStat(),
       exec,
       fetch: fakeFetch().fetch,
       mintDownloadToken: fakeMint().mintDownloadToken,
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(0);
@@ -1012,9 +1005,7 @@ describe("runSudoGate", () => {
     // unchanged, so a SIGHUP (host.json + grant-keys.json re-read) suffices,
     // never a restart.
     const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
+    const target = stagedTarget(paths);
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
     writeFileSync(paths.execdBinary, FAKE_EXECD_BYTES);
     mkdirSync(dirname(paths.unit), { recursive: true });
@@ -1026,15 +1017,11 @@ describe("runSudoGate", () => {
     const lines: string[] = [];
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
+      ...standardDeps(paths, target, lines),
       config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
-      binaryPath: target,
-      stat: rootOwnedStat(),
       exec,
       fetch: fakeFetch().fetch,
       mintDownloadToken: fakeMint().mintDownloadToken,
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(0);
@@ -1050,9 +1037,7 @@ describe("runSudoGate", () => {
     // all — the mint ran only for the missing grant keys, and the service is
     // reloaded (SIGHUP) because only host.json/keys changed.
     const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
+    const target = stagedTarget(paths);
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
     writeFileSync(paths.execdBinary, "old");
     mkdirSync(dirname(paths.unit), { recursive: true });
@@ -1064,15 +1049,10 @@ describe("runSudoGate", () => {
     const mint = fakeMint();
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target),
       exec,
       fetch: fakeFetch().fetch,
       mintDownloadToken: mint.mintDownloadToken,
-      log: () => {},
     });
 
     expect(code).toBe(0);
@@ -1085,9 +1065,7 @@ describe("runSudoGate", () => {
 
   test("an upgrade restarts instead of reloading", async () => {
     const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
+    const target = stagedTarget(paths);
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
     writeFileSync(paths.execdBinary, "old");
     // The installed 1.0.0 is outside the allowed range, so the installer
@@ -1102,15 +1080,11 @@ describe("runSudoGate", () => {
     };
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
+      ...standardDeps(paths, target),
       config: { ...CONFIG, execdVersionAllowed: "^2.0.0" },
-      binaryPath: target,
-      stat: rootOwnedStat(),
       exec: execUpgrade,
       fetch: fakeFetch().fetch,
       mintDownloadToken: fakeMint().mintDownloadToken,
-      log: () => {},
     });
     expect(code).toBe(0);
     const argv = callsOf(exec).map((call) => call.join(" "));
@@ -1119,9 +1093,7 @@ describe("runSudoGate", () => {
 
   test("a v1 binary without --version is replaced and the service restarts", async () => {
     const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
+    const target = stagedTarget(paths);
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
     writeFileSync(paths.execdBinary, "old-v1");
     const base = fakeExec({ active: true });
@@ -1134,15 +1106,10 @@ describe("runSudoGate", () => {
     };
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target),
       exec: execV1,
       fetch: fakeFetch().fetch,
       mintDownloadToken: fakeMint().mintDownloadToken,
-      log: () => {},
     });
     expect(code).toBe(0);
     const argv = callsOf(base).map((call) => call.join(" "));
@@ -1152,9 +1119,7 @@ describe("runSudoGate", () => {
 
   test("a changed unit restarts even when the binary version is unchanged", async () => {
     const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
+    const target = stagedTarget(paths);
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
     writeFileSync(paths.execdBinary, "old");
     mkdirSync(dirname(paths.unit), { recursive: true });
@@ -1162,15 +1127,10 @@ describe("runSudoGate", () => {
     const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target),
       exec,
       fetch: fakeFetch().fetch,
       mintDownloadToken: fakeMint().mintDownloadToken,
-      log: () => {},
     });
     expect(code).toBe(0);
     const argv = callsOf(exec).map((call) => call.join(" "));
@@ -1180,21 +1140,14 @@ describe("runSudoGate", () => {
 
   test("refuses an agent account that is already root-equivalent", async () => {
     const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
+    const target = stagedTarget(paths);
     writeFileSync(paths.sudoers, "agent ALL=(ALL) NOPASSWD: ALL\n");
     const lines: string[] = [];
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target, lines),
       exec: fakeExec({}),
       fetch: fakeFetch().fetch,
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(1);
@@ -1217,16 +1170,11 @@ describe("re-running without a download", () => {
     const mint = fakeMint();
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target, lines),
       exec,
       fetch: fetchFn,
       mintDownloadToken: mint.mintDownloadToken,
       exists: () => true,
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(0);
@@ -1249,18 +1197,10 @@ describe("re-running without a download", () => {
     const { fetch: fetchFn, urls } = fakeFetch();
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec: fakeHostExec({
-        version: "2.0.0",
-        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
-      }),
+      ...standardDeps(paths, target, lines),
+      exec: fakeHostExec({ version: "2.0.0", probe: PROBE_REFUSED }),
       fetch: fetchFn,
       exists: () => true,
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(0);
@@ -1280,19 +1220,12 @@ describe("re-running without a download", () => {
     const mint = fakeMint();
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
+      ...standardDeps(paths, target, lines),
       config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec: fakeHostExec({
-        version: "2.0.0",
-        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
-      }),
+      exec: fakeHostExec({ version: "2.0.0", probe: PROBE_REFUSED }),
       fetch: fetchFn,
       mintDownloadToken: mint.mintDownloadToken,
       exists: () => true,
-      log: (line) => lines.push(line),
     });
 
     // Out of range is no longer a refusal: the installer mints its own token
@@ -1311,18 +1244,11 @@ describe("re-running without a download", () => {
     const lines: string[] = [];
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
+      ...standardDeps(paths, target, lines),
       config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec: fakeHostExec({
-        version: "2.1.0",
-        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
-      }),
+      exec: fakeHostExec({ version: "2.1.0", probe: PROBE_REFUSED }),
       fetch: fakeFetch().fetch,
       exists: () => true,
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(0);
@@ -1332,9 +1258,7 @@ describe("re-running without a download", () => {
   test("an unreadable (pre-2.0) installed muzzle-execd is replaced by a download", async () => {
     const { paths, target } = installedFixture();
     const lines: string[] = [];
-    const base = fakeHostExec({
-      probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
-    });
+    const base = fakeHostExec({ probe: PROBE_REFUSED });
     const execV1: ExecFn = (argv) => {
       if (argv[0] === paths.execdBinary && argv[1] === "--version") {
         // A v1 binary answers --version with its usage text and exit 2.
@@ -1345,16 +1269,11 @@ describe("re-running without a download", () => {
     const mint = fakeMint();
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target, lines),
       exec: execV1,
       fetch: fakeFetch().fetch,
       mintDownloadToken: mint.mintDownloadToken,
       exists: () => true,
-      log: (line) => lines.push(line),
     });
 
     // A pre-2.0 binary reports no version, so it is not reusable: the
@@ -1370,9 +1289,7 @@ describe("re-running without a download", () => {
     mkdirSync(dirname(source), { recursive: true });
     writeFileSync(source, "execd-from-file\n");
     const lines: string[] = [];
-    const exec = fakeHostExec({
-      probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
-    });
+    const exec = fakeHostExec({ probe: PROBE_REFUSED });
 
     const code = await runGate(
       [
@@ -1384,15 +1301,10 @@ describe("re-running without a download", () => {
         "--allow-unverified-execd-file",
       ],
       {
-        paths,
-        getuid: () => 0,
-        config: CONFIG,
-        binaryPath: target,
-        stat: rootOwnedStat(),
+        ...standardDeps(paths, target, lines),
         exec,
         fetch: fakeFetch().fetch,
         exists: () => true,
-        log: (line) => lines.push(line),
       },
     );
 
@@ -1416,17 +1328,10 @@ describe("re-running without a download", () => {
     const lines: string[] = [];
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001", "--execd-file", source], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec: fakeHostExec({
-        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
-      }),
+      ...standardDeps(paths, target, lines),
+      exec: fakeHostExec({ probe: PROBE_REFUSED }),
       fetch: fakeFetch().fetch,
       exists: () => true,
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(1);
@@ -1462,17 +1367,11 @@ describe("re-running without a download", () => {
         sha256(bytes),
       ],
       {
-        paths,
-        getuid: () => 0,
-        config: CONFIG,
-        binaryPath: target,
+        ...standardDeps(paths, target, lines),
         stat: agentOwnedStat,
-        exec: fakeHostExec({
-          probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
-        }),
+        exec: fakeHostExec({ probe: PROBE_REFUSED }),
         fetch: fakeFetch().fetch,
         exists: () => true,
-        log: (line) => lines.push(line),
       },
     );
 
@@ -1493,17 +1392,10 @@ describe("re-running without a download", () => {
     const ok = await runGate(
       ["--sudo-gate", "--allow-uid", "1001", "--execd-file", source, "--execd-sha256", goodSha],
       {
-        paths,
-        getuid: () => 0,
-        config: CONFIG,
-        binaryPath: target,
-        stat: rootOwnedStat(),
-        exec: fakeHostExec({
-          probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
-        }),
+        ...standardDeps(paths, target, lines),
+        exec: fakeHostExec({ probe: PROBE_REFUSED }),
         fetch: fakeFetch().fetch,
         exists: () => true,
-        log: (line) => lines.push(line),
       },
     );
     expect(ok).toBe(0);
@@ -1525,17 +1417,10 @@ describe("re-running without a download", () => {
         "0".repeat(64),
       ],
       {
-        paths: paths2,
-        getuid: () => 0,
-        config: CONFIG,
-        binaryPath: target2,
-        stat: rootOwnedStat(),
-        exec: fakeHostExec({
-          probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
-        }),
+        ...standardDeps(paths2, target2, lines2),
+        exec: fakeHostExec({ probe: PROBE_REFUSED }),
         fetch: fakeFetch().fetch,
         exists: () => true,
-        log: (line) => lines2.push(line),
       },
     );
     expect(bad).toBe(1);
@@ -1552,18 +1437,11 @@ describe("re-running without a download", () => {
     const mint = fakeMint();
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec: fakeHostExec({
-        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
-      }),
+      ...standardDeps(paths, target, lines),
+      exec: fakeHostExec({ probe: PROBE_REFUSED }),
       fetch: fetchFn,
       mintDownloadToken: mint.mintDownloadToken,
       exists: () => true,
-      log: (line) => lines.push(line),
     });
 
     // The bootstrap case: nothing installed, so the installer mints over
@@ -1584,20 +1462,13 @@ describe("re-running without a download", () => {
     const leaking = new Error(`dial failed while holding ${MINTED_TOKEN}`);
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec: fakeHostExec({
-        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
-      }),
+      ...standardDeps(paths, target, lines),
+      exec: fakeHostExec({ probe: PROBE_REFUSED }),
       fetch: fakeFetch().fetch,
       mintDownloadToken: async () => {
         throw leaking;
       },
       exists: () => true,
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(1);
@@ -1614,21 +1485,14 @@ describe("the posture probe", () => {
   test("runs the installed executor as the agent uid through sudo, never as root", async () => {
     const { paths, target } = installedFixture();
     const lines: string[] = [];
-    const exec = fakeHostExec({
-      probe: { status: 0, stdout: `${JSON.stringify(PROBE_OK)}\n`, stderr: "" },
-    });
+    const exec = fakeHostExec({ probe: PROBE_OK_RESULT });
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target, lines),
       exec,
       fetch: fakeFetch().fetch,
       // Only sudo exists: the installer must not need runuser on this host.
       exists: (path) => path === "/usr/bin/sudo",
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(0);
@@ -1656,20 +1520,13 @@ describe("the posture probe", () => {
 
   test("runuser stands in for sudo on a host without it", async () => {
     const { paths, target } = installedFixture();
-    const exec = fakeHostExec({
-      probe: { status: 0, stdout: `${JSON.stringify(PROBE_OK)}\n`, stderr: "" },
-    });
+    const exec = fakeHostExec({ probe: PROBE_OK_RESULT });
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target),
       exec,
       fetch: fakeFetch().fetch,
       exists: (path) => path === "/usr/sbin/runuser",
-      log: () => {},
     });
 
     expect(code).toBe(0);
@@ -1699,15 +1556,10 @@ describe("the posture probe", () => {
     });
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target, lines),
       exec,
       fetch: fakeFetch().fetch,
       exists: (path) => path === "/usr/bin/sudo",
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(0);
@@ -1721,20 +1573,13 @@ describe("the posture probe", () => {
   test("without sudo or runuser the probe is skipped, never retried as root", async () => {
     const { paths, target } = installedFixture();
     const lines: string[] = [];
-    const exec = fakeHostExec({
-      probe: { status: 0, stdout: `${JSON.stringify(PROBE_OK)}\n`, stderr: "" },
-    });
+    const exec = fakeHostExec({ probe: PROBE_OK_RESULT });
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target, lines),
       exec,
       fetch: fakeFetch().fetch,
       exists: () => false,
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(0);
@@ -1750,15 +1595,10 @@ describe("the posture probe", () => {
     });
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target, lines),
       exec,
       fetch: fakeFetch().fetch,
       exists: (path) => path === "/usr/bin/sudo",
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(0);
@@ -1798,9 +1638,7 @@ describe("--grant-keys-file (T5: trusted source, validated before anything is wr
     sourceFile: { uid: number; mode: number },
   ) => {
     const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
+    const target = stagedTarget(paths);
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
     writeFileSync(paths.execdBinary, "installed-execd\n");
     const source = join(paths.configDir, "grant-keys.source.json");
@@ -1809,10 +1647,7 @@ describe("--grant-keys-file (T5: trusted source, validated before anything is wr
     const code = await runGate(
       ["--sudo-gate", "--allow-uid", "1001", "--grant-keys-file", source],
       {
-        paths,
-        getuid: () => 0,
-        config: CONFIG,
-        binaryPath: target,
+        ...standardDeps(paths, target, lines),
         stat: (path: string) => {
           const isSource = path.endsWith("grant-keys.source.json");
           const isBinary = path.endsWith("muzzle-mcp");
@@ -1824,7 +1659,6 @@ describe("--grant-keys-file (T5: trusted source, validated before anything is wr
           };
         },
         exec: fakeExec({}),
-        log: (line) => lines.push(line),
       },
     );
     return { code, lines, paths };
@@ -1928,19 +1762,13 @@ describe("--grant-keys-file (T5: trusted source, validated before anything is wr
     // The fetch path validates with the same shared validator: a broken
     // signing-keys response is refused in the terminal, not in journald.
     const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
+    const target = stagedTarget(paths);
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
     writeFileSync(paths.execdBinary, "installed-execd\n");
     const lines: string[] = [];
 
     const code = await runGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
+      ...standardDeps(paths, target, lines),
       exec: fakeExec({}),
       fetch: fakeFetch({
         grantKeysJson: JSON.stringify({
@@ -1949,7 +1777,6 @@ describe("--grant-keys-file (T5: trusted source, validated before anything is wr
         }),
       }).fetch,
       mintDownloadToken: fakeMint().mintDownloadToken,
-      log: (line) => lines.push(line),
     });
 
     expect(code).toBe(1);
@@ -1968,16 +1795,9 @@ describe("execd release signature verification (T24a, fail-closed)", () => {
     rmSync(paths.execdBinary);
     const lines: string[] = [];
     const base = {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec: fakeHostExec({
-        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
-      }),
+      ...standardDeps(paths, target, lines),
+      exec: fakeHostExec({ probe: PROBE_REFUSED }),
       exists: () => true,
-      log: (line: string) => lines.push(line),
     };
     return { paths, lines, base };
   }

@@ -96,6 +96,11 @@ export const OPS_METHOD_NAMES = [
   // pins the two catalogs together.
   "browser.profiles.list",
   "browser.profile.delete",
+  // HITP Phase 1 PR 3: the agent-facing operator-takeover request. Hub-local
+  // (no navigator I/O): creates a waiting_human browser.takeover operation
+  // the agent waits on through the operations plane. Gated on the
+  // operations.v1 capability; exempt from the takeover_active gate.
+  "browser.request_takeover",
   // 0.10.0 PR 1: the unified async-operations plane. The Hub owns the
   // operation lifecycle; MCP tools wait for and cancel operations through
   // these methods. The `operations.v1` capability token
@@ -515,10 +520,11 @@ export const DEFAULT_NAVIGATOR_EGRESS_INGRESS_PORT = 9444;
  * Default ProfileStore quotas — ONE owner for the values that
  * `navigator/src/profile-store.ts` (constructor defaults), `navigator/src/main.ts`
  * (env-var fallbacks) and `docker-compose.yml` (the `NAVIGATOR_*` env defaults)
- * used to mirror independently. `scripts/check-compose.ts` (rendered config)
- * and `scripts/deployment-defaults.test.ts` (compose/entrypoint text) pin the
- * deployment literals to this table. `stagingTtlMs` is milliseconds; the
- * compose env carries SECONDS (value / 1000).
+ * used to mirror independently. `scripts/generate-compose.ts` renders the
+ * compose defaults from this table (templates in `deploy/`;
+ * `bun run check:compose` fails when a checked-in file drifts), and
+ * `scripts/deployment-defaults.test.ts` pins the remaining shell/TS literals.
+ * `stagingTtlMs` is milliseconds; the compose env carries SECONDS (value / 1000).
  */
 export const DEFAULT_PROFILE_STORE_QUOTAS = {
   profileBytes: 512 * 1024 * 1024,

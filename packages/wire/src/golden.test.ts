@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { decodeFirst } from "../test/test-helpers";
 import {
   encodeWireMessage,
   HEADER_BYTES,
@@ -6,7 +7,6 @@ import {
   WireFrameReader,
   type WireMessage,
 } from "./index";
-import { decodeFirst } from "./test-helpers";
 
 const hex = (bytes: Uint8Array): string =>
   Array.from(bytes)

@@ -4,8 +4,8 @@ Operator runbook for the hardened Hub container introduced in 0.10.9: the
 image now runs the server as the non-root `bun` user (uid/gid 1000) behind a
 read-only rootfs, and the compose `muzzle` service carries the same
 hardening model as the navigator (cap drop, no-new-privileges, resource
-limits, tmpfs mounts). `scripts/check-compose.ts` (`bun run check:compose`)
-asserts the rendered compose values in CI against the shared constants in
+limits, tmpfs mounts). `scripts/generate-compose.ts` (`bun run check:compose`)
+renders the compose values in CI from the shared constants in
 `@muzzle/protocol/vocabulary` (`HUB_MEM_LIMIT_BYTES`, `HUB_PIDS_LIMIT`).
 
 ## What changed
@@ -73,7 +73,7 @@ original ownership metadata — restore them with the same `chown -R
 | `MUZZLE_HUB_PIDS_LIMIT` | `256`   | Process-count cap (server + build + provider subprocesses; fork-bomb guard). The Hub never approaches it in normal operation.                                                                                                                                                                                                      |
 | `MUZZLE_ALLOW_ROOT`     | off     | See "Startup gates" below. Never set in production.                                                                                                                                                                                                                                                                                |
 
-Fixed hardening (not parameterized, asserted by `check:compose`):
+Fixed hardening (not parameterized, kept literal in the compose template):
 
 - `read_only: true` — the container rootfs is read-only; `/app` cannot be
   modified by the server or a compromised process.
@@ -194,7 +194,7 @@ docker exec muzzle-smoke sh -c 'grep -E "CapEff|NoNewPrivs" /proc/self/status'
 # 4. Root refusal: bypassing the entrypoint as root must fail with exit 1:
 docker run --rm --entrypoint bun -e MUZZLE_WEB_PASSWORD=x muzzle-smoke server/src/index.ts
 
-# 5. Compose contract check (renders docker compose config, no starts):
+# 5. Compose contract check (generator drift check + compose config render smoke, no starts):
 bun run check:compose
 ```
 

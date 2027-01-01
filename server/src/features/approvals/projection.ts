@@ -18,6 +18,9 @@ import { type ApprovalListRow, getSudoExecutionArgsJson } from "./repository";
  *   passthrough (the adapters write sanitized non-secret metadata only);
  * - `secret.browser` → only `{ secretKey, expectedHost, field }` picked from
  *   `details_json`;
+ * - `browser.takeover` (HITP Phase 1 PR 3) → only `{ sessionId, reason }`
+ *   picked from `details_json` (the release identity/timestamp ride the
+ *   projection's own decisionActor field, not details);
  * - any other kind → no `details` at all (fail closed on the value-free
  *   guarantee).
  *
@@ -35,6 +38,9 @@ const DETAILS_MAX_CHARS = 4_096;
 
 /** The `secret.browser` whitelist: the only details keys that may ride the admin wire. */
 const BROWSER_DETAIL_KEYS = ["secretKey", "expectedHost", "field"] as const;
+
+/** The `browser.takeover` whitelist (HITP Phase 1 PR 3): metadata only. */
+const BROWSER_TAKEOVER_DETAIL_KEYS = ["sessionId", "reason"] as const;
 
 /** The parsed `details_json` metadata, or undefined when absent/unreadable/not an object. */
 function parseDetailsJson(detailsJson: string): Record<string, unknown> | undefined {
@@ -84,6 +90,20 @@ function projectDetails(
       if (details === undefined) return undefined;
       const picked: Record<string, unknown> = {};
       for (const key of BROWSER_DETAIL_KEYS) {
+        if (key in details) picked[key] = details[key];
+      }
+      return boundedDetails(Object.keys(picked).length > 0 ? picked : undefined);
+    }
+    case "browser.takeover": {
+      // HITP Phase 1 PR 3: the takeover projection exposes the safe
+      // metadata only (sessionId, reason) — never lease ids, operator
+      // input, pixels or tickets. requires_approval = 0 keeps the row out
+      // of GET /api/approvals and pendingApprovals entirely; this case only
+      // shapes the admin event projection.
+      const details = parseDetailsJson(row.details_json);
+      if (details === undefined) return undefined;
+      const picked: Record<string, unknown> = {};
+      for (const key of BROWSER_TAKEOVER_DETAIL_KEYS) {
         if (key in details) picked[key] = details[key];
       }
       return boundedDetails(Object.keys(picked).length > 0 ? picked : undefined);

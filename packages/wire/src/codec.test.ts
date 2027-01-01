@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { codeOf } from "../test/test-helpers";
 import {
   decodeFrame,
   decodeJsonBody,
@@ -14,7 +15,6 @@ import {
   type WireMessage,
   wireErrorToCloseCode,
 } from "./index";
-import { codeOf } from "./test-helpers";
 
 /** One valid value per registered message, in registry order. */
 const samples: readonly WireMessage[] = [

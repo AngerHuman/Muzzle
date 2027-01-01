@@ -1,17 +1,20 @@
 /**
- * Catalog-wide serialization tests (0.9.7) plus the F16 schema-contract
+ * Catalog-wide serialization tests (0.9.7) plus the CR16-12 emitted-schema
  * parity suite: every agent-facing tool advertises standard MCP annotations
- * and the inputSchema owned by the single contract registry
- * (./schema-contract.ts, TOOL_SCHEMA_CONTRACTS), and the advertised schema
- * agrees with the tool's @muzzle/validator DTO — required keys, accepted
- * properties, unknown-key policy, numeric bounds and the documented
- * clamp/reject leniencies (ticket 92c42).
+ * and an inputSchema DERIVED from its own @muzzle/validator DTO
+ * (Dto.toJsonSchema — one source of truth for the advertised shape and the
+ * validation boundary, replacing the deleted schema-contract.ts registry).
+ * The suite pins the emitted schemas against the golden snapshot
+ * (test/emitted-schemas.fixture.ts) and proves the advertised schema still
+ * agrees with DTO behavior — required keys, accepted properties, unknown-key
+ * policy, numeric bounds and the documented clamp/reject leniencies.
  */
 import { describe, expect, test } from "bun:test";
 import { MAX_SNAPSHOT_DEPTH } from "@muzzle/protocol/browser-dto";
 import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
 import { MAX_LIST_ENTRIES } from "@muzzle/protocol/vocabulary";
-import type { ValidatorClass } from "@muzzle/validator";
+import { type CompileOptions, collectSchemaMetadata, type ValidatorClass } from "@muzzle/validator";
+import { BASE_EMITTED_SCHEMAS } from "../../test/emitted-schemas.fixture";
 import {
   ActDto,
   BROWSER_TOOLS,
@@ -19,6 +22,7 @@ import {
   BrowserOpenInputDto,
   BrowserProfileDeleteInputDto,
   BrowserProfilesListInputDto,
+  BrowserRequestTakeoverInputDto,
   FillSecretDto,
   NavigateDto,
   ReloadDto,
@@ -35,12 +39,6 @@ import {
   WaitForOperationTool,
 } from "./operations";
 import { GetPlainSecretInputDto, GetPlainSecretTool } from "./plain";
-import {
-  CATALOG_TOOL_NAMES,
-  type CatalogToolName,
-  TOOL_SCHEMA_CONTRACTS,
-  type ToolSchemaContract,
-} from "./schema-contract";
 import { SudoExecInputDto, SudoExecTool } from "./sudo";
 
 // Constructors only store the api (SudoExecTool additionally registers the
@@ -58,6 +56,30 @@ const ALL_TOOLS: Tool[] = [
   new CancelOperationTool(stubApi),
 ];
 
+/** The 19 agent-facing tool names (the deleted registry's CATALOG_TOOL_NAMES). */
+const TOOL_NAMES = [
+  "get_plain_secret",
+  "list_secrets",
+  "inject_secret",
+  "sudo_exec",
+  "browser_open",
+  "browser_navigate",
+  "browser_reload",
+  "browser_snapshot",
+  "browser_act",
+  "browser_fill_secret",
+  "browser_request_takeover",
+  "browser_screenshot",
+  "browser_downloads",
+  "browser_download_save",
+  "browser_close",
+  "browser_profiles_list",
+  "browser_profile_delete",
+  "wait_for_operation",
+  "cancel_operation",
+] as const;
+type ToolName = (typeof TOOL_NAMES)[number];
+
 /** Recursively collects every object schema node in an inputSchema. */
 function objectSchemas(schema: unknown): Record<string, unknown>[] {
   if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return [];
@@ -69,19 +91,20 @@ function objectSchemas(schema: unknown): Record<string, unknown>[] {
   return out;
 }
 
-// --- F16 parity fixtures -------------------------------------------------------
+// --- parity fixtures -----------------------------------------------------------
 //
 // One fixture per tool: the validation-boundary DTO (exported from the tool
 // file) plus valid inputs that TOGETHER exercise every documented property.
-// The DTO classes stay the validation boundary (AGENTS.md); the fixtures only
-// let the parity tests probe them.
+// The DTO classes stay the validation boundary (AGENTS.md) and now also own
+// the advertised schema (Dto.toJsonSchema); the fixtures let the parity tests
+// probe both.
 
 interface ToolParityFixture {
   dto: ValidatorClass<unknown>;
   validInputs: Record<string, unknown>[];
 }
 
-const PARITY: Record<CatalogToolName, ToolParityFixture> = {
+const PARITY: Record<ToolName, ToolParityFixture> = {
   get_plain_secret: {
     dto: GetPlainSecretInputDto,
     validInputs: [{ key: "my_token" }, { key: "site_login", field: "username" }],
@@ -184,6 +207,10 @@ const PARITY: Record<CatalogToolName, ToolParityFixture> = {
       { sessionId: "s1", secretKey: "site_login", ref: "e3", field: "username" },
     ],
   },
+  browser_request_takeover: {
+    dto: BrowserRequestTakeoverInputDto,
+    validInputs: [{ sessionId: "s1" }, { sessionId: "s1", reason: "Please solve the CAPTCHA" }],
+  },
   browser_screenshot: {
     dto: SessionIdDto,
     validInputs: [{ sessionId: "s1" }],
@@ -229,20 +256,27 @@ const PARITY: Record<CatalogToolName, ToolParityFixture> = {
   },
 };
 
-/**
- * The contract for one tool, widened to the ToolSchemaContract interface:
- * the registry entries keep their literal types (per-entry precision), but
- * generic access over CatalogToolName needs the interface view (some entries
- * have no `required` key at all).
- */
-function contractFor(name: CatalogToolName): ToolSchemaContract {
-  return TOOL_SCHEMA_CONTRACTS[name];
+/** The emitted inputSchema of one tool's DTO (the advertised shape). */
+function schemaOf(name: ToolName): Record<string, unknown> {
+  return PARITY[name].dto.toJsonSchema() as Record<string, unknown>;
 }
 
 /** The documented property names of one tool's advertised inputSchema. */
-function documentedKeys(name: CatalogToolName): string[] {
-  const schema = contractFor(name).inputSchema;
-  return Object.keys(schema.properties ?? {});
+function documentedKeys(name: ToolName): string[] {
+  const schema = schemaOf(name);
+  return Object.keys((schema.properties as Record<string, unknown>) ?? {});
+}
+
+/** The unknown-key policy of one tool's DTO, derived from its validateOptions. */
+function unknownKeysOf(name: ToolName): "reject" | "strip" {
+  const options = PARITY[name].dto.validateOptions as CompileOptions;
+  return options.unknownKeys === "reject" ? "reject" : "strip";
+}
+
+/** The documentation note carried in the DTO's @JsonSchema class metadata. */
+function noteOf(name: ToolName): string {
+  const note = collectSchemaMetadata(PARITY[name].dto).classKeywords.note;
+  return typeof note === "string" ? note : "";
 }
 
 /**
@@ -253,33 +287,12 @@ function documentedKeys(name: CatalogToolName): string[] {
  * validInputs coverage test below).
  */
 const PROBE_UNIVERSE = [
-  ...new Set([...CATALOG_TOOL_NAMES.flatMap((name) => documentedKeys(name)), "zzzUnknownProbe"]),
+  ...new Set([...TOOL_NAMES.flatMap((name) => documentedKeys(name)), "zzzUnknownProbe"]),
 ];
 
 describe("tool catalog serialization (0.9.7)", () => {
-  test("the catalog is the 18 agent-facing tools", () => {
-    expect(ALL_TOOLS.map((t) => t.name).sort()).toEqual(
-      [
-        "browser_act",
-        "browser_close",
-        "browser_download_save",
-        "browser_downloads",
-        "browser_fill_secret",
-        "browser_navigate",
-        "browser_open",
-        "browser_profile_delete",
-        "browser_profiles_list",
-        "browser_reload",
-        "browser_snapshot",
-        "browser_screenshot",
-        "cancel_operation",
-        "get_plain_secret",
-        "inject_secret",
-        "list_secrets",
-        "sudo_exec",
-        "wait_for_operation",
-      ].sort(),
-    );
+  test("the catalog is the 19 agent-facing tools", () => {
+    expect(ALL_TOOLS.map((t) => t.name).sort()).toEqual([...TOOL_NAMES].sort());
   });
 
   test("every tool serializes MCP annotations with all four hints", () => {
@@ -379,21 +392,29 @@ describe("tool catalog serialization (0.9.7)", () => {
   });
 });
 
-describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
-  test("the registry covers exactly the 18 catalog tools and each tool advertises its entry", () => {
-    expect(Object.keys(TOOL_SCHEMA_CONTRACTS).sort()).toEqual([...CATALOG_TOOL_NAMES].sort());
+describe("emitted-schema parity (CR16-12: Dto.toJsonSchema vs DTO behavior)", () => {
+  test("every tool advertises its own DTO's emitted schema (reference equality)", () => {
+    expect(ALL_TOOLS.map((t) => t.name).sort()).toEqual([...TOOL_NAMES].sort());
     const byName = new Map(ALL_TOOLS.map((tool) => [tool.name, tool]));
-    for (const name of CATALOG_TOOL_NAMES) {
+    for (const name of TOOL_NAMES) {
       const tool = byName.get(name);
       expect(tool, name).toBeDefined();
-      // Reference equality: the tool class reads its schema from the registry,
-      // so the advertised shape has exactly one author.
-      expect(tool?.inputSchema, name).toBe(TOOL_SCHEMA_CONTRACTS[name].inputSchema);
+      // Reference equality: the tool class reads its schema from the DTO's
+      // cached toJsonSchema(), so the advertised shape has exactly one author.
+      expect(tool?.inputSchema, name).toBe(PARITY[name].dto.toJsonSchema());
+    }
+  });
+
+  test("the emitted schemas match the golden snapshot", () => {
+    for (const name of TOOL_NAMES) {
+      const emitted = canonicalize(PARITY[name].dto.toJsonSchema());
+      const fixture = canonicalize(BASE_EMITTED_SCHEMAS[name]);
+      expect(emitted, name).toEqual(fixture);
     }
   });
 
   test("every fixture valid input is accepted by its DTO", () => {
-    for (const name of CATALOG_TOOL_NAMES) {
+    for (const name of TOOL_NAMES) {
       const { dto, validInputs } = PARITY[name];
       for (const input of validInputs) {
         const result = dto.validate(input);
@@ -403,9 +424,9 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
   });
 
   test("required keys match DTO rejection when omitted", () => {
-    for (const name of CATALOG_TOOL_NAMES) {
+    for (const name of TOOL_NAMES) {
       const { dto, validInputs } = PARITY[name];
-      const required = contractFor(name).inputSchema.required ?? [];
+      const required = (schemaOf(name).required as string[] | undefined) ?? [];
       for (const key of required) {
         // Some valid input must exercise the required key...
         const carrier = validInputs.find((input) => key in input);
@@ -420,7 +441,7 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
   });
 
   test("every schema property is accepted by its DTO and no exercised key is undocumented", () => {
-    for (const name of CATALOG_TOOL_NAMES) {
+    for (const name of TOOL_NAMES) {
       const { validInputs } = PARITY[name];
       const exercised = new Set(validInputs.flatMap((input) => Object.keys(input)));
       const documented = new Set(documentedKeys(name));
@@ -436,13 +457,12 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
     }
   });
 
-  test("unknown keys are rejected on strict tools and stripped on list_secrets, matching the registry policy", () => {
-    for (const name of CATALOG_TOOL_NAMES) {
+  test("unknown keys are rejected on strict tools and stripped on list_secrets, matching the DTO policy", () => {
+    for (const name of TOOL_NAMES) {
       const { dto, validInputs } = PARITY[name];
-      const contract = contractFor(name);
       const probe = { ...validInputs[0], zzzUnknownProbe: 1 };
       const result = dto.validate(probe);
-      if (contract.unknownKeys === "reject") {
+      if (unknownKeysOf(name) === "reject") {
         expect(result.ok, `${name} must reject unknown keys`).toBe(false);
         if (!result.ok) {
           expect(result.issues[0]?.code, name).toBe("unknownKey");
@@ -456,14 +476,13 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
       }
     }
     // The matrix itself: exactly one lenient tool, everything else strict.
-    const lenient = CATALOG_TOOL_NAMES.filter((name) => contractFor(name).unknownKeys !== "reject");
+    const lenient = TOOL_NAMES.filter((name) => unknownKeysOf(name) !== "reject");
     expect(lenient).toEqual(["list_secrets"]);
   });
 
   test("strict DTOs accept no key outside their own schema (cross-catalog probe)", () => {
-    for (const name of CATALOG_TOOL_NAMES) {
-      const contract = contractFor(name);
-      if (contract.unknownKeys !== "reject") continue; // list_secrets strips; probed above
+    for (const name of TOOL_NAMES) {
+      if (unknownKeysOf(name) !== "reject") continue; // list_secrets strips; probed above
       const { dto, validInputs } = PARITY[name];
       const documented = new Set(documentedKeys(name));
       for (const key of PROBE_UNIVERSE) {
@@ -481,20 +500,18 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
   });
 
   test("list_secrets keeps its documented leniency: integers pass through, non-integers drop, server owns the clamp", () => {
-    const contract = TOOL_SCHEMA_CONTRACTS.list_secrets;
+    const schema = schemaOf("list_secrets");
     // The schema still ADVERTISES the strict shape (additionalProperties:
     // false, 1..MAX bounds) — the leniency is intentional and documented in
-    // the contract note, not enforced by tightening the DTO.
-    expect(contract.inputSchema.additionalProperties).toBe(false);
-    expect(contract.unknownKeys).toBe("strip");
-    expect(contract.outOfRange).toBe("passthrough");
-    expect(contract.note).toContain("Intentional leniency");
+    // the DTO's @JsonSchema note, not enforced by tightening the DTO.
+    expect(schema.additionalProperties).toBe(false);
+    expect(unknownKeysOf("list_secrets")).toBe("strip");
+    expect(noteOf("list_secrets")).toContain("Intentional leniency");
 
-    const limit = contract.inputSchema.properties?.limit as Record<string, unknown>;
-    const offset = contract.inputSchema.properties?.offset as Record<string, unknown>;
-    expect(limit.minimum).toBe(1);
-    expect(limit.maximum).toBe(MAX_LIST_ENTRIES);
-    expect(offset.minimum).toBe(0);
+    const properties = schema.properties as Record<string, Record<string, unknown>>;
+    expect(properties.limit?.minimum).toBe(1);
+    expect(properties.limit?.maximum).toBe(MAX_LIST_ENTRIES);
+    expect(properties.offset?.minimum).toBe(0);
 
     // Integers — including out-of-range ones — pass through untouched (the
     // SERVER clamps limit into 1..MAX_LIST_ENTRIES and offset to >= 0).
@@ -512,12 +529,12 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
   });
 
   test("sudo_exec wire bounds in the schema match SUDO_REQUEST_LIMITS and the DTO rejects outside them", () => {
-    const contract = TOOL_SCHEMA_CONTRACTS.sudo_exec;
-    const timeoutMs = contract.inputSchema.properties?.timeoutMs as Record<string, unknown>;
-    expect(timeoutMs.minimum).toBe(SUDO_REQUEST_LIMITS.minTimeoutMs);
-    expect(timeoutMs.maximum).toBe(SUDO_REQUEST_LIMITS.maxTimeoutMs);
-    expect(contract.unknownKeys).toBe("reject");
-    expect(contract.outOfRange).toBe("reject");
+    const properties = schemaOf("sudo_exec").properties as Record<string, Record<string, unknown>>;
+    const timeoutMs = properties.timeoutMs;
+    expect(timeoutMs?.minimum).toBe(SUDO_REQUEST_LIMITS.minTimeoutMs);
+    expect(timeoutMs?.maximum).toBe(SUDO_REQUEST_LIMITS.maxTimeoutMs);
+    expect(unknownKeysOf("sudo_exec")).toBe("reject");
+    expect(noteOf("sudo_exec")).toContain("Two-stage timeout policy");
 
     const valid = { command: "id", reason: "check" };
     // Wire out-of-range: rejected at the DTO (the host-budget clamp inside
@@ -538,10 +555,13 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
   });
 
   test("browser_snapshot maxDepth bounds in the schema match MAX_SNAPSHOT_DEPTH and the DTO policy", () => {
-    const contract = TOOL_SCHEMA_CONTRACTS.browser_snapshot;
-    const maxDepth = contract.inputSchema.properties?.maxDepth as Record<string, unknown>;
-    expect(maxDepth.minimum).toBe(1);
-    expect(maxDepth.maximum).toBe(MAX_SNAPSHOT_DEPTH);
+    const properties = schemaOf("browser_snapshot").properties as Record<
+      string,
+      Record<string, unknown>
+    >;
+    const maxDepth = properties.maxDepth;
+    expect(maxDepth?.minimum).toBe(1);
+    expect(maxDepth?.maximum).toBe(MAX_SNAPSHOT_DEPTH);
 
     for (const value of [0, MAX_SNAPSHOT_DEPTH + 1, 1.5]) {
       const result = SnapshotDto.validate({ sessionId: "s1", maxDepth: value });
@@ -554,11 +574,12 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
   });
 
   test("inject_secret env stays an open string map while the tool itself stays strict", () => {
-    const contract = TOOL_SCHEMA_CONTRACTS.inject_secret;
-    const env = contract.inputSchema.properties?.env as Record<string, unknown>;
+    const schema = schemaOf("inject_secret");
+    const properties = schema.properties as Record<string, Record<string, unknown>>;
+    const env = properties.env;
     // The env map is the one intentionally open object in the catalog.
-    expect(env.additionalProperties).toEqual({ type: "string" });
-    expect(contract.inputSchema.additionalProperties).toBe(false);
+    expect(env?.additionalProperties).toEqual({ type: "string" });
+    expect(schema.additionalProperties).toBe(false);
 
     // Arbitrary env var names and field values are accepted by the DTO (the
     // Hub owns the env-name policy and the map limit).
@@ -579,8 +600,8 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
   });
 
   test("browser_navigate schema descriptions document the 0.9.13 compact-snapshot default (shape unchanged)", () => {
-    const contract = TOOL_SCHEMA_CONTRACTS.browser_navigate;
-    const props = contract.inputSchema.properties as unknown as Record<
+    const schema = schemaOf("browser_navigate");
+    const props = schema.properties as Record<
       string,
       { description?: string; enum?: readonly string[] }
     >;
@@ -596,7 +617,10 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
         "waitUntil",
       ].sort(),
     );
-    expect(contract.inputSchema.required).toEqual(["sessionId", "url"]);
+    expect([...((schema.required as string[] | undefined) ?? [])].sort()).toEqual([
+      "sessionId",
+      "url",
+    ]);
     expect(props.snapshotMode?.enum).toEqual(["full", "compact", "interactive", "diff"]);
 
     const includeSnapshot = props.includeSnapshot?.description ?? "";
@@ -613,21 +637,21 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
     expect(includeScreenshot).toContain("suppresses the default compact snapshot");
     expect(includeScreenshot).toContain("includeSnapshot: true");
 
-    // The contract note pins the default to the client layer (the DTO and
-    // the Hub/Navigator wire contract keep includeSnapshot opt-in).
-    expect(contract.note).toContain("client layer");
+    // The note pins the default to the client layer (the DTO and the
+    // Hub/Navigator wire contract keep includeSnapshot opt-in).
+    expect(noteOf("browser_navigate")).toContain("client layer");
   });
 
   test("browser_snapshot schema descriptions document the 0.9.16 compact default (shape unchanged)", () => {
-    const contract = TOOL_SCHEMA_CONTRACTS.browser_snapshot;
-    const props = contract.inputSchema.properties as unknown as Record<
+    const schema = schemaOf("browser_snapshot");
+    const props = schema.properties as Record<
       string,
       { description?: string; enum?: readonly string[] }
     >;
     // The advertised wire shape is untouched: same properties, same enum,
     // same required keys — only the description wording changed.
     expect(Object.keys(props).sort()).toEqual(["maxDepth", "mode", "sessionId"].sort());
-    expect(contract.inputSchema.required).toEqual(["sessionId"]);
+    expect(schema.required).toEqual(["sessionId"]);
     expect(props.mode?.enum).toEqual(["full", "compact", "interactive", "diff"]);
 
     const mode = props.mode?.description ?? "";
@@ -640,14 +664,14 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
     expect(mode).toContain("lines omitted to fit budget");
     expect(mode).toContain('browser_snapshot(mode="interactive") or maxDepth to narrow');
 
-    // The contract note pins the default to the client layer (the DTO and
-    // the Hub/Navigator wire contract keep "full" as their default).
-    expect(contract.note).toContain("client layer");
+    // The note pins the default to the client layer (the DTO and the
+    // Hub/Navigator wire contract keep "full" as their default).
+    expect(noteOf("browser_snapshot")).toContain("client layer");
   });
 
   test("browser_reload schema (0.9.19) mirrors navigate WITHOUT a url field", () => {
-    const contract = TOOL_SCHEMA_CONTRACTS.browser_reload;
-    const props = contract.inputSchema.properties as unknown as Record<
+    const schema = schemaOf("browser_reload");
+    const props = schema.properties as Record<
       string,
       { description?: string; enum?: readonly string[] }
     >;
@@ -657,15 +681,15 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
       ["includeScreenshot", "includeSnapshot", "sessionId", "snapshotMode", "waitUntil"].sort(),
     );
     expect(props).not.toHaveProperty("url");
-    expect(contract.inputSchema.required).toEqual(["sessionId"]);
-    expect(contract.inputSchema.additionalProperties).toBe(false);
+    expect(schema.required).toEqual(["sessionId"]);
+    expect(schema.additionalProperties).toBe(false);
     expect(props.waitUntil?.enum).toEqual(["load", "domcontentloaded"]);
     expect(props.snapshotMode?.enum).toEqual(["full", "compact", "interactive", "diff"]);
     // The compact-snapshot default is documented as a client-layer default,
     // same wording contract as browser_navigate.
     expect(props.includeSnapshot?.description ?? "").toContain('snapshotMode "compact"');
-    expect(contract.note).toContain("client layer");
-    expect(contract.note).toContain("not_allowed");
+    expect(noteOf("browser_reload")).toContain("client layer");
+    expect(noteOf("browser_reload")).toContain("not_allowed");
 
     // The DTO enforces the same shape: a url key is an unknown key, and the
     // snapshotMode companion rule (false + mode) is rejected.
@@ -677,15 +701,15 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
   });
 
   test("browser_act schema descriptions document the 0.9.21 compact-snapshot default (shape unchanged)", () => {
-    const contract = TOOL_SCHEMA_CONTRACTS.browser_act;
-    const props = contract.inputSchema.properties as unknown as Record<
+    const schema = schemaOf("browser_act");
+    const props = schema.properties as Record<
       string,
       { description?: string; enum?: readonly string[] }
     >;
     // The advertised wire shape is untouched: same properties, same enums,
     // same required keys — only the description wording changed.
-    expect(contract.inputSchema.required).toEqual(["sessionId"]);
-    expect(contract.inputSchema.additionalProperties).toBe(false);
+    expect(schema.required).toEqual(["sessionId"]);
+    expect(schema.additionalProperties).toBe(false);
     // Mirror of the navigate assertion: the act snapshotMode enum includes
     // the 0.9.21 opt-in "diff" mode.
     expect(props.snapshotMode?.enum).toEqual(["full", "compact", "interactive", "diff"]);
@@ -709,10 +733,10 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
     expect(includeScreenshot).toContain("suppresses the default compact snapshot");
     expect(includeScreenshot).toContain("includeSnapshot: true");
 
-    // The contract note pins the default to the client layer (the DTO and
-    // the Hub/Navigator wire contract keep includeSnapshot opt-in).
-    expect(contract.note).toContain("client layer");
-    expect(contract.note).toContain("opt-in");
+    // The note pins the default to the client layer (the DTO and the
+    // Hub/Navigator wire contract keep includeSnapshot opt-in).
+    expect(noteOf("browser_act")).toContain("client layer");
+    expect(noteOf("browser_act")).toContain("opt-in");
 
     // The DTO still enforces the companion rule: false + mode is rejected.
     expect(
@@ -731,11 +755,9 @@ describe("F16 schema-contract parity (schema-contract.ts vs the DTOs)", () => {
 
 describe("browser_open schema contract parity (0.9.18 egress identity)", () => {
   test("the advertised browser_open inputSchema keeps additionalProperties: false and exposes NO egress fields", () => {
-    const contract = TOOL_SCHEMA_CONTRACTS.browser_open;
-    expect(contract.inputSchema.additionalProperties).toBe(false);
-    const props = Object.keys(
-      (contract.inputSchema.properties ?? {}) as Record<string, unknown>,
-    ).sort();
+    const schema = schemaOf("browser_open");
+    expect(schema.additionalProperties).toBe(false);
+    const props = Object.keys((schema.properties ?? {}) as Record<string, unknown>).sort();
     // Exactly the pre-0.9.18 agent-facing properties — the exclave's
     // egressLocale/egressTimezone are infrastructure assertions attached to
     // the internal op params, never agent-settable via the MCP schema.
@@ -765,3 +787,26 @@ describe("browser_open schema contract parity (0.9.18 egress identity)", () => {
     ).toBe(true);
   });
 });
+
+// --- CR16-12 snapshot comparison helpers ----------------------------------------
+
+/**
+ * Canonical form for schema comparison: object keys sorted recursively and
+ * `required` arrays sorted (both are sets semantically, so ordering is not
+ * part of the advertised contract).
+ */
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      out[key] =
+        key === "required" && Array.isArray(record[key])
+          ? [...(record[key] as unknown[])].map(String).sort()
+          : canonicalize(record[key]);
+    }
+    return out;
+  }
+  return value;
+}

@@ -1,3 +1,4 @@
+import { type NavigatorErrorCode } from "@muzzle/protocol/browser-dto";
 import { COMPOSE_ERROR_MESSAGES } from "../../core/ops";
 
 /**
@@ -86,6 +87,11 @@ export const BROWSER_ERROR_MESSAGES = {
     "Action triggered a JavaScript dialog, which was auto-dismissed; dialog flows are unsupported.",
   act_native_shortcut:
     "Key targets native browser UI (tab or window management, tab switching, zoom, or chrome focus); browser-chrome shortcuts are unsupported.",
+  // HITP Phase 1 PR 2: the operator-input gate's refusal (navigator answers
+  // 422 shortcut_blocked); distinct from act_native_shortcut, which the
+  // agent-facing browser_act press path keeps.
+  shortcut_blocked:
+    "Operator input refused: the key combo targets native browser UI (tab or window management, tab switching, zoom, or chrome focus); browser-chrome shortcuts are unsupported.",
   act_native_control:
     "Click target is a native picker control (date, time, color, or file input); native picker dialogs are unsupported.",
   act_target_unresolvable:
@@ -133,6 +139,18 @@ export const BROWSER_ERROR_MESSAGES = {
   artifact_quota_exceeded:
     "Session artifact quota (25 MiB) exceeded; close the session or wait for artifacts to expire.",
   download_unsupported: "File downloads require a client that supports direct media artifacts.",
+  // HITP Phase 1 PR 3: the takeover gate and lease vocabulary. takeover_active
+  // answers every non-close agent op while an operator holds (or is being
+  // asked to hold) the session; takeover_already_claimed answers a second
+  // concurrent operator claim; takeover_not_active answers a release or
+  // input relay that names no live lease. None of these texts may contain
+  // the dead-transport marker substrings scanned by
+  // server/test/browser-error-messages.test.ts.
+  takeover_active:
+    "An operator is controlling this browser session; agent operations are paused until the operator releases control.",
+  takeover_already_claimed:
+    "This takeover is already claimed by an operator; wait for the current lease to end before claiming again.",
+  takeover_not_active: "No active takeover lease matches this request.",
 } as const;
 
 /**
@@ -159,8 +177,15 @@ export type BrowserErrorCode = keyof typeof BROWSER_ERROR_MESSAGES;
  * a fixed whitelist). The Record annotation compile-checks every Hub code
  * against the catalog; the contract test re-checks it at runtime and drives
  * `asBrowserServiceError` over every entry.
+ *
+ * CR22-01: the key type is the shared protocol `NavigatorErrorCode`
+ * vocabulary, so the table is EXHAUSTIVE — every navigator wire code must be
+ * classified here (a new code added to `@muzzle/protocol` fails compile until
+ * it gets an entry), and no entry may name a code outside the vocabulary.
+ * Codes with no distinct Hub meaning keep their current flattening via an
+ * explicit `navigator_error` entry (never by silence).
  */
-export const NAVIGATOR_ERROR_CODE_MAP: Readonly<Record<string, BrowserErrorCode>> = {
+export const NAVIGATOR_ERROR_CODE_MAP: Readonly<Record<NavigatorErrorCode, BrowserErrorCode>> = {
   // Session and policy codes with their own Hub meaning.
   unknown_session: "session_not_found",
   not_allowed: "not_allowed",
@@ -189,6 +214,10 @@ export const NAVIGATOR_ERROR_CODE_MAP: Readonly<Record<string, BrowserErrorCode>
   act_fill_not_fillable: "act_fill_not_fillable",
   act_dialog_auto_dismissed: "act_dialog_auto_dismissed",
   act_native_shortcut: "act_native_shortcut",
+  // HITP Phase 1 PR 2: the operator-input gate refusal keeps its own
+  // structured meaning through the Hub (the live-view relay surfaces it to
+  // the operator), distinct from the browser_act press refusal above.
+  shortcut_blocked: "shortcut_blocked",
   act_native_control: "act_native_control",
   act_target_unresolvable: "act_target_unresolvable",
   // 0.9.19 drag / browser.reload: NOT idempotent, so their timeout codes
@@ -221,7 +250,55 @@ export const NAVIGATOR_ERROR_CODE_MAP: Readonly<Record<string, BrowserErrorCode>
   download_timeout: "download_timeout",
   download_failed: "download_failed",
   artifact_quota_exceeded: "artifact_quota_exceeded",
+  // CR22-01: explicit classification of vocabulary codes that have no distinct
+  // Hub meaning — they keep their current flattening to the generic
+  // navigator_error, but now by an explicit entry (the exhaustive Record
+  // above forces every vocabulary code to be classified here). Session/grant
+  // boundary codes the Hub deliberately does not surface with their own text:
+  profile_flush_timeout: "navigator_error",
+  grant_expired: "navigator_error",
+  ingress_not_configured: "navigator_error",
+  // Navigator-internal codes (probe/backstop/title-read timeouts and the
+  // unconfigured artifact store) that never carried a Hub-specific meaning:
+  artifact_store_unconfigured: "navigator_error",
+  fill_timeout: "navigator_error",
+  frame_mask_probe_timeout: "navigator_error",
+  frame_probe_timeout: "navigator_error",
+  navigate_timeout: "navigator_error",
+  profile_storage_quota_exceeded: "navigator_error",
+  // Control-API transport-level literals (HTTP-status-driven answers, not
+  // structured NavigatorError codes); the Hub answers its own text for these:
+  bad_request: "navigator_error",
+  media_stream_cap: "navigator_error",
+  method_not_allowed: "navigator_error",
+  navigator_error: "navigator_error",
+  not_found: "navigator_error",
+  payload_too_large: "navigator_error",
+  unauthorized: "navigator_error",
 };
+
+/**
+ * Look up the Hub code for a navigator error code (CR22-01). The mapping
+ * table is exhaustive over the protocol `NavigatorErrorCode` vocabulary at
+ * compile time; this helper is the single runtime lookup both the service
+ * layer (`asBrowserServiceError`) and the ops layer (the screenshot artifact
+ * codes) read, so the two surfaces can never disagree. It admits arbitrary
+ * strings because the Hub-side client also mints transport codes that are not
+ * navigator wire codes ("aborted", "insecure_transport", "http_500", …);
+ * those are not vocabulary members and return undefined so callers fail closed
+ * to `navigator_error` — identical to the pre-CR22 flat-Record lookup.
+ */
+export function lookupNavigatorHubCode(code: string): BrowserErrorCode | undefined {
+  // Own-property lookup: indexing a plain object with an arbitrary string
+  // returns INHERITED values for names like "__proto__", "constructor" or
+  // "toString" instead of undefined, so those transport codes would escape
+  // the fail-closed guarantee (an object-valued code and an empty message).
+  // Object.hasOwn keeps every non-member — inherited names included — on the
+  // undefined path to navigator_error.
+  return Object.hasOwn(NAVIGATOR_ERROR_CODE_MAP, code)
+    ? NAVIGATOR_ERROR_CODE_MAP[code as NavigatorErrorCode]
+    : undefined;
+}
 
 /**
  * 0.9.17: the same-caller `profile_in_use` recovery text. When the profile

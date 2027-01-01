@@ -9,7 +9,7 @@
  * - The CLIENT deadline (`opClientDeadlineMs`) is the local wait an exclave
  *   client (clients/basic `TcpApi`, the e2e wire driver) arms for one op.
  * - The HUB deadline (`opHubDeadlineMs`) is the cap the Hub enforces on the
- *   caller's `op.deadlineMs` (server `ports-v2.ts`): the Hub aborts the
+ *   caller's `op.deadlineMs` (server `tunnel-ports.ts`): the Hub aborts the
  *   in-flight work and answers one structured `op_timeout` error when it
  *   fires. It is strictly below the client deadline, so a well-behaved
  *   client always receives the structured `op_timeout` answer before its own
@@ -31,6 +31,10 @@
  *   close/profiles): navigator 30 s, Hub 35 s (+5 s), client 40 s (+5 s).
  * - update.fetch: no navigator bound (a Hub-side chunk read); Hub 25 s,
  *   client 30 s (+5 s each side).
+ * - browser.request_takeover (HITP Phase 1 PR 3): no navigator bound (a
+ *   Hub-local synchronous dispatch + one operations-row insert); Hub 25 s,
+ *   client 30 s — the update.fetch shape, pinned explicitly so it never
+ *   falls back to the flat default.
  * - every other method: client 10 s (the historical flat default), Hub 9 s
  *   (+1 s margin).
  *
@@ -95,6 +99,19 @@ export const OP_DEADLINE_BROWSER_OP: OpDeadlineSpec = {
 export const OP_DEADLINE_UPDATE_FETCH: OpDeadlineSpec = { clientMs: 30_000, hubMs: 25_000 };
 
 /**
+ * browser.request_takeover (HITP Phase 1 PR 3): a Hub-local op — the
+ * synchronous takeover-state dispatch plus one operations-row insert, no
+ * navigator I/O — so it takes the update.fetch shape (30 s client / 25 s
+ * Hub, no navigator bound) instead of the navigator-driven browser-op
+ * group. It is excluded from BROWSER_OP_GROUP below and pinned here
+ * explicitly so it can never fall back to the accidental 10 s/9 s default.
+ */
+export const OP_DEADLINE_BROWSER_REQUEST_TAKEOVER: OpDeadlineSpec = {
+  clientMs: 30_000,
+  hubMs: 25_000,
+};
+
+/**
  * operations.wait (0.10.0 PR 1): a bounded long-poll slice. The Hub holds the
  * wait up to its 25 s cap and answers the current structured snapshot before
  * the deadline fires, so the client's 30 s timer is only a transport
@@ -120,13 +137,17 @@ export const OP_DEADLINE_OPERATIONS_CLAIM: OpDeadlineSpec = {
 /**
  * The browser ops that share the 30 s navigator bound group — DERIVED from
  * the shared catalog (SSOT-15), never listed by hand: every `browser.*`
- * method except the two with their own explicit specs below (open and
- * screenshot) belongs to this group, so a newly cataloged browser method
- * cannot silently fall back to the 10 s/9 s default. The contract test pins
- * the derivation at runtime.
+ * method except the ones with their own explicit specs below (open,
+ * screenshot and the Hub-local request_takeover) belongs to this group, so
+ * a newly cataloged browser method cannot silently fall back to the 10 s/9 s
+ * default. The contract test pins the derivation at runtime.
  */
 const BROWSER_OP_GROUP: readonly OpsMethodName[] = OPS_METHOD_NAMES.filter(
-  (name) => name.startsWith("browser.") && name !== "browser.open" && name !== "browser.screenshot",
+  (name) =>
+    name.startsWith("browser.") &&
+    name !== "browser.open" &&
+    name !== "browser.screenshot" &&
+    name !== "browser.request_takeover",
 );
 
 /**
@@ -137,6 +158,7 @@ const BROWSER_OP_GROUP: readonly OpsMethodName[] = OPS_METHOD_NAMES.filter(
 export const OP_DEADLINE_MATRIX: Readonly<Partial<Record<OpsMethodName, OpDeadlineSpec>>> = {
   "browser.open": OP_DEADLINE_BROWSER_OPEN,
   "browser.screenshot": OP_DEADLINE_BROWSER_SCREENSHOT,
+  "browser.request_takeover": OP_DEADLINE_BROWSER_REQUEST_TAKEOVER,
   ...Object.fromEntries(BROWSER_OP_GROUP.map((method) => [method, OP_DEADLINE_BROWSER_OP])),
   "update.fetch": OP_DEADLINE_UPDATE_FETCH,
   "operations.wait": OP_DEADLINE_OPERATIONS_WAIT,
@@ -185,6 +207,12 @@ const RETRYABLE_OPS: ReadonlySet<string> = new Set<string>([
   "browser.downloads",
   "browser.profiles.list",
   "browser.close",
+  // HITP Phase 1 PR 3: browser.request_takeover is idempotent by
+  // construction — a duplicate request while a takeover is requested/active
+  // returns the SAME operation instead of creating a second one, so a
+  // timeout retry is safe (it re-reads the in-flight request rather than
+  // duplicating it).
+  "browser.request_takeover",
   // 0.10.0 PR 1: reads of the operation state. operations.claim (one-shot
   // consume) and operations.cancel (a mutation) are deliberately absent.
   "operations.get",

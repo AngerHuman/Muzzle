@@ -14,18 +14,13 @@
  * running pool; the EgressManager facade wraps these with its own dial
  * seam and fatal-verdict handling.
  */
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import http from "node:http";
 import type tls from "node:tls";
 import { MediaArtifactDescriptorDto } from "@muzzle/protocol/egress-dto";
 import {
   EGRESS_HEADER_ERROR,
-  EGRESS_HEADER_EXCLAVE_ID,
-  EGRESS_HEADER_GRANT_EXPIRES_AT,
-  EGRESS_HEADER_HUB_BOOT_ID,
-  EGRESS_HEADER_SESSION_ID,
   type EgressGrant,
-  formatConnectAuthority,
   formatMediaRangeHeader,
   type MediaArtifactDescriptor,
   mediaArtifactPath,
@@ -41,6 +36,7 @@ import {
   STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
+import { armIngressDeadline, ingressRequest } from "./ingress-http";
 import { DIAL_TIMEOUT_MS, defaultDialIngress } from "./phase1-dialer";
 
 /**
@@ -177,15 +173,14 @@ function resolveRangeSpec(
   const { start, end, suffix } = parsed.value;
   // Cross-field shape rules (domain logic on the DTO-validated fields):
   // suffix is exclusive with start/end; end requires start; at least one
-  // field must be present.
+  // field must be present. The end-without-start case is covered by the
+  // second check (start absent + end present throws here), so no separate
+  // guard is needed for it.
   if (suffix !== undefined && (start !== undefined || end !== undefined)) {
     throw new FetchArtifactError("bad_descriptor", 0, "range spec mixes suffix with start/end");
   }
   if (start === undefined && (end !== undefined || suffix === undefined)) {
     throw new FetchArtifactError("bad_descriptor", 0, "range spec needs start or suffix");
-  }
-  if (end !== undefined && start === undefined) {
-    throw new FetchArtifactError("bad_descriptor", 0, "range end requires start");
   }
   const resolution = resolveMediaRange(formatMediaRangeHeader(parsed.value), totalBytes);
   if (resolution.kind !== "range") {
@@ -297,14 +292,14 @@ async function fetchArtifactRequest(
       const fail = (err: FetchArtifactError): void => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        clearDeadline();
         cleanup();
         reject(err);
       };
       const succeed = (value: FetchArtifactRangeResult): void => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        clearDeadline();
         cleanup();
         resolve(value);
       };
@@ -320,30 +315,96 @@ async function fetchArtifactRequest(
         );
       };
       const rangeHeader = rangeSpec === undefined ? undefined : formatMediaRangeHeader(rangeSpec);
-      // Bun note (same as phase 1): createConnection is honored only with NO
-      // agent option; the unique fake host keeps the global agent key unique
-      // and the real ingress authority rides in the explicit Host header.
-      const req = http.request({
+      // The shared grant-authenticated ingress bootstrap (ingress-http.ts):
+      // the same Host authority, bearer grant + binding headers and Bun
+      // fake-host/createConnection workaround as the phase-1 READY upgrade.
+      const req = ingressRequest({
         method: "GET",
         path: mediaArtifactPath(descriptor.artifactId),
-        host: `media-${randomUUID()}`,
-        port: 1,
+        grant,
+        sock,
+        hostPrefix: "media",
         headers: {
-          Host: formatConnectAuthority(grant.ingressHost, grant.ingressPort),
-          Authorization: `Bearer ${grant.token}`,
-          [EGRESS_HEADER_SESSION_ID]: grant.sessionId,
-          [EGRESS_HEADER_EXCLAVE_ID]: grant.exclaveId,
-          [EGRESS_HEADER_HUB_BOOT_ID]: grant.hubBootId,
-          [EGRESS_HEADER_GRANT_EXPIRES_AT]: String(grant.grantExpiresAt),
           ...(rangeHeader !== undefined ? { Range: rangeHeader } : {}),
           Connection: "close",
         },
-        createConnection: () => sock,
       });
-      const timer = setTimeout(() => {
-        req.destroy(new Error("artifact fetch timed out"));
-      }, opts.timeoutMs ?? ARTIFACT_FETCH_TIMEOUT_MS);
-      timer.unref?.();
+      const clearDeadline = armIngressDeadline(
+        req,
+        opts.timeoutMs ?? ARTIFACT_FETCH_TIMEOUT_MS,
+        "artifact fetch timed out",
+      );
+      /**
+       * The shared 206/200 body-reading skeleton (CR16-03): the header
+       * checks (Content-Length against the expected length, Content-Type
+       * against the descriptor MIME), then the bounded chunk collection and
+       * the end/error handlers. The two status branches differ ONLY in the
+       * parameters — 206 reads exactly the resolved slice (cap = the slice
+       * length; the sha is verified only when the range covers the whole
+       * artifact), 200 reads the whole artifact under maxBytes (sha always
+       * verified) and slices a requested range locally.
+       */
+      const readBody = (
+        res: http.IncomingMessage,
+        p: {
+          status: number;
+          /** The exact body length to expect (206: sliceLen; 200: byteLength). */
+          expectedLen: number;
+          /** The streaming byte cap (206: sliceLen; 200: maxBytes). */
+          cap: number;
+          oversizeMessage: string;
+          /** Verify the whole-artifact sha256 of the received body. */
+          verifySha: boolean;
+          /** Maps the verified body to the result shape of the branch. */
+          toResult: (body: Buffer) => FetchArtifactRangeResult;
+        },
+      ): void => {
+        const contentLength = res.headers["content-length"];
+        if (contentLength !== String(p.expectedLen)) {
+          res.resume();
+          fail(new FetchArtifactError("bad_content_length", p.status));
+          return;
+        }
+        const contentType = res.headers["content-type"];
+        if (contentType !== descriptor.mimeType) {
+          res.resume();
+          fail(new FetchArtifactError("bad_mime", p.status));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer) => {
+          if (settled) return;
+          total += chunk.length;
+          if (total > p.cap) {
+            // Settle FIRST (req.destroy() emits 'error' synchronously, which
+            // would otherwise win the race with the transport error).
+            fail(new FetchArtifactError("oversize", p.status, p.oversizeMessage));
+            req.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          if (settled) return;
+          const body = Buffer.concat(chunks);
+          if (body.length !== p.expectedLen) {
+            fail(new FetchArtifactError("bad_length", p.status));
+            return;
+          }
+          if (p.verifySha) {
+            const sha256 = createHash("sha256").update(body).digest("hex");
+            if (sha256 !== descriptor.sha256) {
+              fail(new FetchArtifactError("sha_mismatch", p.status));
+              return;
+            }
+          }
+          succeed(p.toResult(body));
+        });
+        res.on("error", () => {
+          fail(transportFailure(p.status));
+        });
+      };
       req.on("response", (res) => {
         const status = res.statusCode ?? 0;
         const codeHeader = res.headers[EGRESS_HEADER_ERROR];
@@ -378,62 +439,21 @@ async function fetchArtifactRequest(
             fail(new FetchArtifactError("bad_content_range", status));
             return;
           }
-          const contentLength = res.headers["content-length"];
           const sliceLen = expected.end - expected.start + 1;
-          if (contentLength !== String(sliceLen)) {
-            res.resume();
-            fail(new FetchArtifactError("bad_content_length", status));
-            return;
-          }
-          const contentType = res.headers["content-type"];
-          if (contentType !== descriptor.mimeType) {
-            res.resume();
-            fail(new FetchArtifactError("bad_mime", status));
-            return;
-          }
-          const chunks: Buffer[] = [];
-          let total = 0;
-          res.on("data", (chunk: Buffer) => {
-            if (settled) return;
-            total += chunk.length;
-            if (total > sliceLen) {
-              fail(
-                new FetchArtifactError(
-                  "oversize",
-                  status,
-                  `range body exceeded the ${sliceLen}-byte range length`,
-                ),
-              );
-              req.destroy();
-              return;
-            }
-            chunks.push(chunk);
-          });
-          res.on("end", () => {
-            if (settled) return;
-            const body = Buffer.concat(chunks);
-            if (body.length !== sliceLen) {
-              fail(new FetchArtifactError("bad_length", status));
-              return;
-            }
+          readBody(res, {
+            status,
+            expectedLen: sliceLen,
+            cap: sliceLen,
+            oversizeMessage: `range body exceeded the ${sliceLen}-byte range length`,
             // A partial range cannot verify the whole-artifact sha256 — the
             // sha is checked only when the range covers the entire artifact.
-            if (expected.start === 0 && expected.end === descriptor.byteLength - 1) {
-              const sha256 = createHash("sha256").update(body).digest("hex");
-              if (sha256 !== descriptor.sha256) {
-                fail(new FetchArtifactError("sha_mismatch", status));
-                return;
-              }
-            }
-            succeed({
+            verifySha: expected.start === 0 && expected.end === descriptor.byteLength - 1,
+            toResult: (body) => ({
               data: body,
               start: expected.start,
               end: expected.end,
               total: descriptor.byteLength,
-            });
-          });
-          res.on("error", () => {
-            fail(transportFailure(status));
+            }),
           });
           return;
         }
@@ -445,64 +465,26 @@ async function fetchArtifactRequest(
         // 200: whole artifact (either no range was sent, or the server ignored
         // the Range header — in both cases the full body is sha256-verified and
         // a requested range is sliced locally).
-        const contentLength = res.headers["content-length"];
-        if (contentLength !== String(descriptor.byteLength)) {
-          res.resume();
-          fail(new FetchArtifactError("bad_content_length", status));
-          return;
-        }
-        const contentType = res.headers["content-type"];
-        if (contentType !== descriptor.mimeType) {
-          res.resume();
-          fail(new FetchArtifactError("bad_mime", status));
-          return;
-        }
-        const chunks: Buffer[] = [];
-        let total = 0;
-        res.on("data", (chunk: Buffer) => {
-          if (settled) return;
-          total += chunk.length;
-          if (total > maxBytes) {
-            // Settle FIRST (req.destroy() emits 'error' synchronously, which
-            // would otherwise win the race with the transport error).
-            fail(
-              new FetchArtifactError("oversize", status, `body exceeded the ${maxBytes}-byte cap`),
-            );
-            req.destroy();
-            return;
-          }
-          chunks.push(chunk);
-        });
-        res.on("end", () => {
-          if (settled) return;
-          const body = Buffer.concat(chunks);
-          if (body.length !== descriptor.byteLength) {
-            fail(new FetchArtifactError("bad_length", status));
-            return;
-          }
-          const sha256 = createHash("sha256").update(body).digest("hex");
-          if (sha256 !== descriptor.sha256) {
-            fail(new FetchArtifactError("sha_mismatch", status));
-            return;
-          }
-          if (expected !== null) {
-            succeed({
-              data: body.subarray(expected.start, expected.end + 1),
-              start: expected.start,
-              end: expected.end,
-              total: descriptor.byteLength,
-            });
-            return;
-          }
-          succeed({
-            data: body,
-            start: 0,
-            end: descriptor.byteLength - 1,
-            total: descriptor.byteLength,
-          });
-        });
-        res.on("error", () => {
-          fail(transportFailure(status));
+        readBody(res, {
+          status,
+          expectedLen: descriptor.byteLength,
+          cap: maxBytes,
+          oversizeMessage: `body exceeded the ${maxBytes}-byte cap`,
+          verifySha: true,
+          toResult: (body) =>
+            expected !== null
+              ? {
+                  data: body.subarray(expected.start, expected.end + 1),
+                  start: expected.start,
+                  end: expected.end,
+                  total: descriptor.byteLength,
+                }
+              : {
+                  data: body,
+                  start: 0,
+                  end: descriptor.byteLength - 1,
+                  total: descriptor.byteLength,
+                },
         });
       });
       req.on("error", (err) => {

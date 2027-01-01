@@ -21,7 +21,7 @@
  * - the runtime mode guard (actions[] mutually exclusive with
  *   from/to/steps) and the drag field-shape defenses.
  *
- * Uses the shared fake-browser harness (./fake-browser) against a real
+ * Uses the shared fake-browser harness (../test/fake-browser) against a real
  * egress ingress and loopback proxy — the same pattern as
  * sessions-tickets.test.ts.
  */
@@ -29,8 +29,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { makeHarness, type TicketPageSpec } from "../test/fake-browser";
 import { EgressIngress } from "./egress-ingress";
-import { makeHarness, type TicketPageSpec } from "./fake-browser";
 import { SessionService } from "./session-service";
 import {
   NavigatorError,
@@ -125,7 +125,7 @@ function openInput(overrides: Record<string, unknown> = {}) {
   };
 }
 
-/** The fake viewport is 1280x720 (see fake-browser.ts viewportSize). */
+/** The fake viewport is 1280x720 (see test/fake-browser.ts viewportSize). */
 const dragSpec = (overrides: Partial<TicketPageSpec> = {}): TicketPageSpec => ({
   url: "https://example.com/",
   title: "Fake",

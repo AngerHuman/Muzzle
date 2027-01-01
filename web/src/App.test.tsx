@@ -269,6 +269,33 @@ describe("App shell", () => {
     await mount();
     expect(document.querySelector(".env-pill")).toBeNull();
   });
+
+  test("bootstrap answers that land after unmount are cancelled, not applied", async () => {
+    // Both probes stay in flight past the unmount; their late answers must be
+    // swallowed by the shared cancelled flag instead of repainting a dead tree.
+    const pending = new Map<string, (response: Response) => void>();
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      return new Promise<Response>((resolve) => {
+        pending.set(url.pathname, resolve);
+      });
+    }) as typeof fetch;
+
+    render(<App />);
+    expect(pending.has("/api/auth/session")).toBe(true);
+    expect(pending.has("/api/health")).toBe(true);
+    cleanup();
+
+    pending.get("/api/auth/session")?.(
+      json({ authenticated: true, user: USER, expiresAt: "2027-01-01T00:00:00.000Z" }),
+    );
+    pending.get("/api/health")?.(
+      json({ ok: true, mock: false, version: "0.2.0", commit: "abc1234" }),
+    );
+    await settle();
+
+    expect(document.body.textContent).toBe("");
+  });
 });
 
 describe("App live approvals (PR 4)", () => {
@@ -436,6 +463,22 @@ describe("App mobile drawer", () => {
     click(".topbar__menu");
     act(() => {
       document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.getElementById("app-sidebar")?.classList.contains("is-open")).toBe(false);
+    expect(document.querySelector(".app-main")?.hasAttribute("inert")).toBe(false);
+    expect(document.activeElement).toBe(document.querySelector(".topbar__menu"));
+  });
+
+  test("Escape dispatched directly on window closes the drawer and restores focus too", async () => {
+    // The consolidated listener sits on window, so a keydown targeted at
+    // window itself (not bubbled from document) must take the same path.
+    stubApi();
+    await mount();
+    click(".topbar__menu");
+    act(() => {
+      window.dispatchEvent(
         new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
       );
     });

@@ -72,6 +72,69 @@ const TYPE_FIELDS: Record<"login" | "note" | "card" | "text", readonly string[]>
   note: ["value"],
 };
 
+/**
+ * AGENTS.md documented exception (external format): the upstream
+ * Vaultwarden/Bitwarden JSON this driver parses is an OS/external format
+ * whose field set is data — the upstream server's version decides the
+ * shape, answers arrive under EITHER camelCase or PascalCase keys, and
+ * unknown keys are tolerated for version skew. The parsing is also fused
+ * with E2EE domain logic (per-field fail-closed decryption, key zeroing on
+ * every path), which is not a DTO shape. The handwritten typeof checks
+ * below are therefore the documented exception, not missing Validator
+ * DTOs; the alias pickers centralize the one repeated pattern.
+ */
+
+/**
+ * Reads an upstream field that answers under either its camelCase or
+ * PascalCase name. The camel key wins when present AND correctly typed; a
+ * wrong-typed camel value falls through to the Pascal key — exactly the
+ * handwritten ternaries this replaces.
+ */
+function pickString(
+  record: Record<string, unknown>,
+  camel: string,
+  pascal: string,
+): string | undefined {
+  const c = record[camel];
+  if (typeof c === "string") return c;
+  const p = record[pascal];
+  return typeof p === "string" ? p : undefined;
+}
+
+/** Number-typed variant of pickString (same fall-through semantics). */
+function pickNumber(
+  record: Record<string, unknown>,
+  camel: string,
+  pascal: string,
+): number | undefined {
+  const c = record[camel];
+  if (typeof c === "number") return c;
+  const p = record[pascal];
+  return typeof p === "number" ? p : undefined;
+}
+
+/**
+ * The fail-closed meta for a cipher that stays visible but undecryptable
+ * (missing base key, anomalous revisionDate, unreadable per-item key):
+ * metadata only, no fields, decryptable false. `deletedAt` is preserved
+ * per path — the bad-revision path computed it, the key paths answer null.
+ */
+function undecryptableMeta(id: string, type: string, deletedAt: string | null): ProviderSecretMeta {
+  return { externalRef: id, type, fieldPresence: {}, deletedAt, decryptable: false };
+}
+
+/**
+ * Non-2xx status → provider error code. Every mapped status answers the
+ * same envelope (detail `HTTP <status>`, status echoed), so only the code
+ * varies; unmapped statuses are upstream_unavailable.
+ */
+const STATUS_ERROR_CODES: Record<number, ProviderError> = {
+  401: "upstream_auth",
+  403: "upstream_auth",
+  404: "not_found",
+  429: "upstream_rate_limited",
+};
+
 export interface VaultwardenDriverOptions {
   baseUrl: string;
   config: VaultwardenConfig;
@@ -205,24 +268,10 @@ export class VaultwardenDriver implements SecretProvider {
     }
 
     const text = new TextDecoder().decode(res.body);
-    if (res.status === 401 || res.status === 403) {
-      return {
-        ok: false,
-        error: "upstream_auth",
-        detail: `HTTP ${res.status}`,
-        status: res.status,
-      };
-    }
-    if (res.status === 404) {
-      return { ok: false, error: "not_found", detail: "HTTP 404", status: 404 };
-    }
-    if (res.status === 429) {
-      return { ok: false, error: "upstream_rate_limited", detail: "HTTP 429", status: 429 };
-    }
     if (res.status < 200 || res.status >= 300) {
       return {
         ok: false,
-        error: "upstream_unavailable",
+        error: STATUS_ERROR_CODES[res.status] ?? "upstream_unavailable",
         detail: `HTTP ${res.status}`,
         status: res.status,
       };
@@ -328,13 +377,8 @@ export class VaultwardenDriver implements SecretProvider {
     if (!res.ok) return res;
 
     const obj = res.data as Record<string, unknown>;
-    const kdf = typeof obj.kdf === "number" ? obj.kdf : typeof obj.Kdf === "number" ? obj.Kdf : 0;
-    const kdfIterations =
-      typeof obj.kdfIterations === "number"
-        ? obj.kdfIterations
-        : typeof obj.KdfIterations === "number"
-          ? obj.KdfIterations
-          : 600_000;
+    const kdf = pickNumber(obj, "kdf", "Kdf") ?? 0;
+    const kdfIterations = pickNumber(obj, "kdfIterations", "KdfIterations") ?? 600_000;
 
     // T14: the prelogin answer is untrusted upstream input. Refuse an
     // unsupported KDF or an out-of-range iteration count HERE, before any
@@ -397,12 +441,7 @@ export class VaultwardenDriver implements SecretProvider {
   ): Promise<
     { ok: true; keys: UnlockedKeys } | { ok: false; error: ProviderError; detail: string }
   > {
-    const protectedKey =
-      typeof profile.key === "string"
-        ? profile.key
-        : typeof profile.Key === "string"
-          ? profile.Key
-          : null;
+    const protectedKey = pickString(profile, "key", "Key") ?? null;
     if (!protectedKey) {
       return { ok: false, error: "invalid_response", detail: "sync profile missing protected key" };
     }
@@ -415,22 +454,15 @@ export class VaultwardenDriver implements SecretProvider {
       zeroSymmetricKey(stretched);
 
       const orgKeys = new Map<string, SymmetricKey>();
-      const encPrivKey =
-        typeof profile.privateKey === "string"
-          ? profile.privateKey
-          : typeof profile.PrivateKey === "string"
-            ? profile.PrivateKey
-            : null;
+      const encPrivKey = pickString(profile, "privateKey", "PrivateKey");
       const orgs = (profile.organizations ?? profile.Organizations) as unknown;
       if (encPrivKey && Array.isArray(orgs)) {
         const privDer = decryptCipherBytes(encPrivKey, userKey);
         for (const entry of orgs) {
           if (!entry || typeof entry !== "object") continue;
           const org = entry as Record<string, unknown>;
-          const orgId =
-            typeof org.id === "string" ? org.id : typeof org.Id === "string" ? org.Id : null;
-          const orgKeyStr =
-            typeof org.key === "string" ? org.key : typeof org.Key === "string" ? org.Key : null;
+          const orgId = pickString(org, "id", "Id");
+          const orgKeyStr = pickString(org, "key", "Key");
           if (orgId && orgKeyStr) {
             try {
               orgKeys.set(orgId, unlockOrgKey(orgKeyStr, privDer));
@@ -514,11 +546,10 @@ export class VaultwardenDriver implements SecretProvider {
   ): { meta: ProviderSecretMeta; fields: Record<string, string> } | null {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
     const item = raw as Record<string, unknown>;
-    const id = typeof item.id === "string" ? item.id : typeof item.Id === "string" ? item.Id : "";
+    const id = pickString(item, "id", "Id") ?? "";
     if (!id) return null;
 
-    const typeNum =
-      typeof item.type === "number" ? item.type : typeof item.Type === "number" ? item.Type : 0;
+    const typeNum = pickNumber(item, "type", "Type") ?? 0;
     const knownType = BW_CIPHER_TYPE[typeNum];
     // An unrecognized cipher type (e.g. Bitwarden's SSH key, type 5) is still
     // an item the source reports: it imports as a `custom` policy row with the
@@ -526,25 +557,11 @@ export class VaultwardenDriver implements SecretProvider {
     // would make it invisible instead.
     const type = knownType ?? `cipher_${typeNum}`;
 
-    const orgId =
-      typeof item.organizationId === "string"
-        ? item.organizationId
-        : typeof item.OrganizationId === "string"
-          ? item.OrganizationId
-          : null;
+    const orgId = pickString(item, "organizationId", "OrganizationId");
     const baseKey = orgId ? keys.orgKeys.get(orgId) : keys.userKey;
 
     if (!baseKey) {
-      return {
-        fields: {},
-        meta: {
-          externalRef: id,
-          type,
-          fieldPresence: {},
-          deletedAt: null,
-          decryptable: false,
-        },
-      };
+      return { fields: {}, meta: undecryptableMeta(id, type, null) };
     }
 
     // T14: revisionDate feeds freshness and revision-mismatch decisions, so
@@ -554,39 +571,20 @@ export class VaultwardenDriver implements SecretProvider {
     const revision = revisionDateOf(item);
     const deletedAt = deletedDateOf(item);
     if (revision === null) {
-      return {
-        fields: {},
-        meta: {
-          externalRef: id,
-          type,
-          fieldPresence: {},
-          deletedAt,
-          decryptable: false,
-        },
-      };
+      return { fields: {}, meta: undecryptableMeta(id, type, deletedAt) };
     }
 
     // Modern Bitwarden/Vaultwarden clients wrap each cipher in its own per-item
     // 64-byte symmetric key (`cipher.key`), encrypted under `userKey` or `orgKey`.
     let key = baseKey;
     let ownedItemKey: SymmetricKey | null = null;
-    const cipherKeyStr =
-      typeof item.key === "string" ? item.key : typeof item.Key === "string" ? item.Key : null;
+    const cipherKeyStr = pickString(item, "key", "Key");
     if (cipherKeyStr) {
       try {
         ownedItemKey = unlockUserKey(cipherKeyStr, baseKey);
         key = ownedItemKey;
       } catch {
-        return {
-          fields: {},
-          meta: {
-            externalRef: id,
-            type,
-            fieldPresence: {},
-            deletedAt: null,
-            decryptable: false,
-          },
-        };
+        return { fields: {}, meta: undecryptableMeta(id, type, null) };
       }
     }
 
@@ -796,23 +794,14 @@ export class VaultwardenDriver implements SecretProvider {
  * stable across upgrades.
  */
 function revisionDateOf(item: Record<string, unknown>): string | null | undefined {
-  const raw =
-    typeof item.revisionDate === "string"
-      ? item.revisionDate
-      : typeof item.RevisionDate === "string"
-        ? item.RevisionDate
-        : undefined;
+  const raw = pickString(item, "revisionDate", "RevisionDate");
   if (raw === undefined) return undefined;
   return Number.isNaN(Date.parse(raw)) ? null : raw;
 }
 
 /** Reads a cipher's deletedDate (absent reads as null). */
 function deletedDateOf(item: Record<string, unknown>): string | null {
-  return typeof item.deletedDate === "string"
-    ? item.deletedDate
-    : typeof item.DeletedDate === "string"
-      ? item.DeletedDate
-      : null;
+  return pickString(item, "deletedDate", "DeletedDate") ?? null;
 }
 
 /**
