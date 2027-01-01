@@ -10,12 +10,7 @@
 
 import type { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { openDatabase } from "../src/core/db";
 import {
-  type ExternalRef,
   type ProviderRegistry,
   type ProviderReveal,
   RegistryError,
@@ -24,11 +19,16 @@ import {
 import { createSingleFlight, type SingleFlight } from "../src/core/providers/singleflight";
 import { resolveBrowserFill } from "../src/features/browser/fill-policy";
 import type { BrowserServiceErrorCode } from "../src/features/browser/service";
-import { insertBindingRow } from "../src/features/external/repository";
 import { insertSecretRow } from "../src/features/secrets/repository";
 import { validateSecretCreate } from "../src/features/secrets/validation";
-import { insertSourceRow } from "../src/features/sources/repository";
-import { validateSourceCreate } from "../src/features/sources/validation";
+import {
+  createTempFileDb,
+  insertExternalLogin,
+  insertLocalLogin,
+  mockProvider,
+  mockRegistry,
+  okReveal,
+} from "./browser-fixtures";
 
 const HOST = "login.test";
 const SECRET_PASSWORD = "s3cret-fill-password";
@@ -42,177 +42,8 @@ afterEach(() => {
 });
 
 function createTestDb(): Database {
-  const dir = mkdtempSync(join(tmpdir(), "muzzle-browser-fill-"));
-  const db = openDatabase(join(dir, "muzzle.db"));
-  cleanups.push(() => {
-    db.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
-  return db;
+  return createTempFileDb("muzzle-browser-fill-", (cleanup) => cleanups.push(cleanup));
 }
-
-/** Inserts a local-vault login secret; returns its row id. */
-function insertLocalLogin(
-  db: Database,
-  key: string,
-  data: { username?: string; password?: string; totp?: string | null },
-  allowedDomains: string[] = [HOST],
-): string {
-  const row = insertSecretRow(db, {
-    ...validateSecretCreate({
-      key,
-      type: "login",
-      data: { type: "login", ...data },
-      // 0.10.8 T22: new secrets default to all modes off / deny-all ACL /
-      // empty-domain deny. These tests exercise the fill policy itself, so
-      // they opt into browser mode + legacy-style access explicitly, and
-      // default the domain policy to the test host.
-      modes: { plain: false, inject: false, browser: true },
-    }),
-    exclaveScope: "all",
-  });
-  db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run(
-    JSON.stringify(allowedDomains),
-    row.id,
-  );
-  return row.id;
-}
-
-interface ExternalOptions {
-  presence?: Record<string, boolean>;
-  itemType?: string;
-  sourceEnabled?: boolean;
-  sourceDecryptable?: boolean;
-  bindingDecryptable?: boolean;
-  deleted?: boolean;
-  missing?: boolean;
-  revision?: string | null;
-  refreshMode?: "op" | "cache";
-  allowedDomains?: string[];
-}
-
-/** Inserts a source + login secret + binding; returns ids. */
-function insertExternalLogin(
-  db: Database,
-  key: string,
-  opts: ExternalOptions = {},
-): {
-  secretId: string;
-  sourceId: string;
-} {
-  const source = insertSourceRow(
-    db,
-    validateSourceCreate({
-      name: "vw",
-      kind: "vaultwarden",
-      baseUrl: "https://vault.example.com",
-      config: { email: "ops@example.com", masterPassword: "test-master-password" },
-    }),
-  );
-  if (opts.sourceEnabled === false) {
-    db.query("UPDATE secret_sources SET enabled = 0 WHERE id = ?").run(source.id);
-  }
-  if (opts.sourceDecryptable === false) {
-    db.query("UPDATE secret_sources SET decryptable = 0 WHERE id = ?").run(source.id);
-  }
-  if (opts.refreshMode) {
-    db.query("UPDATE secret_sources SET refresh_mode = ? WHERE id = ?").run(
-      opts.refreshMode,
-      source.id,
-    );
-  }
-  const row = insertSecretRow(db, {
-    ...validateSecretCreate({
-      key,
-      type: "login",
-      data: { type: "login", username: "alice", password: "local-placeholder" },
-      // 0.10.8 T22: see insertLocalLogin — explicit browser mode + access.
-      modes: { plain: false, inject: false, browser: true },
-    }),
-    exclaveScope: "all",
-  });
-  // A pure external secret carries no local value payload.
-  db.query("DELETE FROM secret_values WHERE secret_id = ?").run(row.id);
-  // 0.10.8 T22: an absent domain policy defaults to the test host (empty now
-  // means deny-all); tests that exercise the empty/corrupt policy overwrite
-  // the column directly.
-  db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run(
-    JSON.stringify(opts.allowedDomains ?? [HOST]),
-    row.id,
-  );
-  insertBindingRow(db, {
-    secretId: row.id,
-    sourceId: source.id,
-    externalRef: "item-1",
-    itemType: (opts.itemType ?? "login") as never,
-    providerItemType: opts.itemType ?? "login",
-    presenceJson: JSON.stringify(opts.presence ?? { username: true, password: true }),
-    urisJson: "[]",
-    revision: opts.revision === undefined ? "rev-1" : opts.revision,
-    updatedAt: null,
-    decryptable: opts.bindingDecryptable === false ? 0 : 1,
-  });
-  if (opts.deleted) {
-    db.query("UPDATE secret_bindings SET external_deleted_at = ? WHERE secret_id = ?").run(
-      new Date().toISOString(),
-      row.id,
-    );
-  }
-  if (opts.missing) {
-    db.query("UPDATE secret_bindings SET missing_since = ? WHERE secret_id = ?").run(
-      new Date().toISOString(),
-      row.id,
-    );
-  }
-  return { secretId: row.id, sourceId: source.id };
-}
-
-interface MockProvider {
-  provider: SecretProvider;
-  calls: ExternalRef[];
-}
-
-/** A mock provider whose reveal answer is swappable per test. */
-function mockProvider(answer: () => ProviderReveal | Promise<ProviderReveal>): MockProvider {
-  const calls: ExternalRef[] = [];
-  const provider: SecretProvider = {
-    async probe() {
-      return { ok: true };
-    },
-    async list() {
-      return { items: [] };
-    },
-    async reveal(ref: ExternalRef): Promise<ProviderReveal> {
-      calls.push(ref);
-      return answer();
-    },
-  };
-  return { provider, calls };
-}
-
-/** A hand-rolled registry around the mock provider, with injectable failures. */
-function mockRegistry(
-  mock: MockProvider,
-  opts: { registryError?: RegistryError; throwError?: Error } = {},
-): ProviderRegistry {
-  return {
-    async withProvider<T>(
-      _sourceId: string,
-      fn: (provider: SecretProvider) => Promise<T>,
-    ): Promise<T> {
-      if (opts.registryError) throw opts.registryError;
-      if (opts.throwError) throw opts.throwError;
-      return fn(mock.provider);
-    },
-    invalidate: () => {},
-    dispose: () => {},
-  };
-}
-
-const okReveal = (fields: Record<string, string>): ProviderReveal => ({
-  fields,
-  freshness: "op",
-});
 
 async function resolve(
   db: Database,
@@ -268,7 +99,10 @@ describe("resolveBrowserFill — local vault (regression)", () => {
 
   test("refuses a local secret without a password", async () => {
     const db = createTestDb();
-    const id = insertLocalLogin(db, "poc-login", { username: "alice", password: SECRET_PASSWORD });
+    const { id } = insertLocalLogin(db, "poc-login", {
+      username: "alice",
+      password: SECRET_PASSWORD,
+    });
     // The create DTO requires a password; strip it from the stored blob to
     // simulate a degraded local record.
     db.query("UPDATE secret_values SET data = ? WHERE secret_id = ?").run(
@@ -756,7 +590,7 @@ describe("resolveBrowserFill — field-specific requirements (external)", () => 
 describe("resolveBrowserFill — field-specific requirements (local)", () => {
   test("username-only request succeeds when the local secret has no password", async () => {
     const db = createTestDb();
-    const id = insertLocalLogin(db, "poc-login", {
+    const { id } = insertLocalLogin(db, "poc-login", {
       username: "alice",
       password: SECRET_PASSWORD,
     });
@@ -786,7 +620,7 @@ describe("resolveBrowserFill — field-specific requirements (local)", () => {
 
   test("generic fill still requires password — backward compatible", async () => {
     const db = createTestDb();
-    const id = insertLocalLogin(db, "poc-login", {
+    const { id } = insertLocalLogin(db, "poc-login", {
       username: "alice",
       password: SECRET_PASSWORD,
     });
@@ -811,7 +645,7 @@ describe("resolveBrowserFill — browser mode enforcement (0.10.0 PR 3)", () => 
 
   test("refuses a local secret with browser mode off, before any value is read", async () => {
     const db = createTestDb();
-    const id = insertLocalLogin(db, "no-browser-login", {
+    const { id } = insertLocalLogin(db, "no-browser-login", {
       username: "alice",
       password: SECRET_PASSWORD,
     });
@@ -863,7 +697,7 @@ describe("resolveBrowserFill — browser mode enforcement (0.10.0 PR 3)", () => 
     // ops handler (request time) and the claim materializer (post-consume),
     // so an approved fill can resolve a gated secret at claim time.
     const db = createTestDb();
-    const id = insertLocalLogin(db, "gated-login", {
+    const { id } = insertLocalLogin(db, "gated-login", {
       username: "alice",
       password: SECRET_PASSWORD,
     });

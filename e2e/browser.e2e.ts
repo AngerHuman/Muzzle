@@ -49,6 +49,7 @@ import {
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
 import { fetchArtifactBytes, fetchArtifactRangeBytes } from "../clients/basic/src/egress/manager";
+import { errCodeOp, errOp, okOp, op, setAuditSink, snapshotText } from "./browser/ops";
 import {
   certsDir,
   compose,
@@ -112,21 +113,30 @@ interface Ctx {
 const ctx = {} as Ctx;
 let stackStarted = false;
 
+/** Service name -> diagnostics label, for the dumpLogs failure tails. */
+const LOG_LABEL: Record<string, string> = {
+  muzzle: "hub",
+  navigator: "navigator",
+  exclave: "exclave agent",
+};
+
+/** Best-effort compose log tails for failure diagnostics (output unchanged). */
+function dumpLogs(tail: number, ...services: string[]): void {
+  for (const service of services) {
+    console.log(`---- ${LOG_LABEL[service] ?? service} logs (tail) ----`);
+    console.log(compose("logs", "--no-color", "--tail", String(tail), service));
+  }
+}
+
 /** browser.open + grant handoff + wait for the exclave agent's READY marker. */
 async function openSession(): Promise<{
   sessionId: string;
   grantToken: string;
   grant: EgressGrant;
 }> {
-  const open = await callOp(ctx.conn, "browser.open", {});
-  ctx.opResponses.push(open.raw);
+  const open = await op(ctx.conn, "browser.open", {});
   if (!open.ok) {
-    console.log("---- hub logs (tail) ----");
-    console.log(compose("logs", "--no-color", "--tail", "30", "muzzle"));
-    console.log("---- navigator logs (tail) ----");
-    console.log(compose("logs", "--no-color", "--tail", "30", "navigator"));
-    console.log("---- exclave agent logs (tail) ----");
-    console.log(compose("logs", "--no-color", "--tail", "30", "exclave"));
+    dumpLogs(30, "muzzle", "navigator", "exclave");
   }
   expect(open.ok).toBe(true);
   const sessionId = open.result?.sessionId as string;
@@ -191,6 +201,8 @@ beforeAll(async () => {
   ctx.conn = conn;
   ctx.capabilities = capabilities;
   ctx.opResponses = [];
+  // Checked op helpers record every raw answer frame into the audit trail.
+  setAuditSink((raw) => ctx.opResponses.push(raw));
 }, 900_000);
 
 afterAll(async () => {
@@ -297,16 +309,9 @@ test("unauthenticated CONNECT to the session loopback proxy is rejected (407)", 
 });
 
 test("op: browser.navigate to https://login.poc.test/ (through the tunnel)", async () => {
-  const nav = await callOp(ctx.conn, "browser.navigate", {
-    sessionId: ctx.sessionId,
-    url: TARGET_URL,
-  });
-  ctx.opResponses.push(nav.raw);
+  const nav = await op(ctx.conn, "browser.navigate", { sessionId: ctx.sessionId, url: TARGET_URL });
   if (!nav.ok) {
-    console.log("---- navigator logs (tail) ----");
-    console.log(compose("logs", "--no-color", "--tail", "40", "navigator"));
-    console.log("---- exclave agent logs (tail) ----");
-    console.log(compose("logs", "--no-color", "--tail", "40", "exclave"));
+    dumpLogs(40, "navigator", "exclave");
   }
   expect(nav.ok).toBe(true);
 });
@@ -318,20 +323,17 @@ test("egress: the exclave agent dialed the target through the policy dialer", ()
 });
 
 test("op: browser.snapshot returns aria snapshot with refs", async () => {
-  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(snap.raw);
-  ctx.snapshot1 = String(snap.result?.snapshot ?? "");
+  const snap = await op(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.snapshot1 = snapshotText(snap);
   expect(snap.ok).toBe(true);
   expect(/\[ref=e\d+\]/.test(ctx.snapshot1)).toBe(true);
 });
 
 test("op: browser.fill_secret fills username+password generically", async () => {
-  const fill = await callOp(ctx.conn, "browser.fill_secret", {
+  const fill = await okOp(ctx.conn, "browser.fill_secret", {
     sessionId: ctx.sessionId,
     secretKey: "poc-login",
   });
-  ctx.opResponses.push(fill.raw);
-  expect(fill.ok).toBe(true);
   expect(JSON.stringify(fill.result?.filled)).toContain("password");
 });
 
@@ -339,10 +341,8 @@ test("snapshot after fill redacts the password (contains ] and [..])", async () 
   // TARGET_PASSWORD is "s3cret]poc[pass" — contains both ] and a [..] pair.
   // A snapshot taken AFTER fill_secret but BEFORE submit must NOT contain the
   // password anywhere, and must show [REDACTED] for the password field.
-  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(snap.raw);
-  expect(snap.ok).toBe(true);
-  const snapshotAfterFill = String(snap.result?.snapshot ?? "");
+  const snap = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  const snapshotAfterFill = snapshotText(snap);
   expect(snapshotAfterFill).not.toContain(TARGET_PASSWORD);
   expect(snapshotAfterFill).not.toContain("s3cret]poc[pass");
   expect(snapshotAfterFill).not.toContain("]poc[");
@@ -358,20 +358,17 @@ test("flow: submit button ref found in snapshot", () => {
 test("op: browser.act click submit", async () => {
   const submitRef = /button[^\n]*\[ref=(e\d+)\]/.exec(ctx.snapshot1)?.[1];
   if (!submitRef) throw new Error("no submit ref — previous test failed");
-  const click = await callOp(ctx.conn, "browser.act", {
+  await okOp(ctx.conn, "browser.act", {
     sessionId: ctx.sessionId,
     action: "click",
     ref: submitRef,
   });
-  ctx.opResponses.push(click.raw);
-  expect(click.ok).toBe(true);
   await sleep(1500);
 });
 
 test("flow: protected page visible in the same context after login", async () => {
-  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(snap.raw);
-  const snapshot2 = String(snap.result?.snapshot ?? "");
+  const snap = await op(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  const snapshot2 = snapshotText(snap);
   expect(snapshot2).toContain("Logged in as alice");
 });
 
@@ -383,18 +380,14 @@ test("snapshot of a contenteditable page succeeds without leaking editable text"
   // bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4), so the
   // snapshot SUCCEEDS — but the editable text must never appear in it, and
   // the element itself stays visible with its ref.
-  const nav = await callOp(ctx.conn, "browser.navigate", {
+  const nav = await okOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,
     url: "https://login.poc.test/editable",
   });
-  ctx.opResponses.push(nav.raw);
-  expect(nav.ok).toBe(true);
   // navigate carries the challenge state of the final page (clean here).
   expect(nav.result?.challenge).toEqual({ detected: false, kind: null });
-  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(snap.raw);
-  expect(snap.ok).toBe(true);
-  const text = String(snap.result?.snapshot ?? "");
+  const snap = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  const text = snapshotText(snap);
   // The raw editable text must never appear in any response.
   expect(snap.raw).not.toContain("EDITABLE-SECRET-TEXT");
   expect(text).not.toContain("EDITABLE-SECRET-TEXT");
@@ -405,12 +398,7 @@ test("snapshot of a contenteditable page succeeds without leaking editable text"
   expect(/\[ref=(?:f\d+)?e\d+\]/.test(text)).toBe(true);
   expect(snap.result?.challenge).toEqual({ detected: false, kind: null });
   // Restore the login page for the following policy tests.
-  const back = await callOp(ctx.conn, "browser.navigate", {
-    sessionId: ctx.sessionId,
-    url: TARGET_URL,
-  });
-  ctx.opResponses.push(back.raw);
-  expect(back.ok).toBe(true);
+  await okOp(ctx.conn, "browser.navigate", { sessionId: ctx.sessionId, url: TARGET_URL });
 });
 
 test("snapshot of a page with a loading iframe succeeds without leaking editable text", async () => {
@@ -424,19 +412,15 @@ test("snapshot of a page with a loading iframe succeeds without leaking editable
   // no editable text may appear, and the loaded child frame must still be
   // captured (its static marker present) — a skipped capturable frame
   // would leak its editable secret.
-  const nav = await callOp(ctx.conn, "browser.navigate", {
+  await okOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,
     url: "https://login.poc.test/frame-loading",
   });
-  ctx.opResponses.push(nav.raw);
-  expect(nav.ok).toBe(true);
   // Let the post-load script append the /hang iframe and start its
   // (never-committing) navigation.
   await new Promise((r) => setTimeout(r, 3000));
-  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(snap.raw);
-  expect(snap.ok).toBe(true);
-  const text = String(snap.result?.snapshot ?? "");
+  const snap = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  const text = snapshotText(snap);
   // No editable text in any response, from any frame.
   expect(snap.raw).not.toContain("MAIN-EDITABLE-SECRET-TEXT");
   expect(snap.raw).not.toContain("CHILD-EDITABLE-SECRET-TEXT");
@@ -455,12 +439,7 @@ test("snapshot of a page with a loading iframe succeeds without leaking editable
   // and committed-but-unevaluable frames intentionally fail closed.
   expect(/- checkbox[^\n]*\[ref=f\d+e\d+\]/.test(text)).toBe(true);
   // Restore the login page for the following tests.
-  const back = await callOp(ctx.conn, "browser.navigate", {
-    sessionId: ctx.sessionId,
-    url: TARGET_URL,
-  });
-  ctx.opResponses.push(back.raw);
-  expect(back.ok).toBe(true);
+  await okOp(ctx.conn, "browser.navigate", { sessionId: ctx.sessionId, url: TARGET_URL });
 });
 
 test("op: browser.act click_at clicks a closed-shadow-DOM widget by viewport coordinates (challenge fallback)", async () => {
@@ -472,77 +451,55 @@ test("op: browser.act click_at clicks a closed-shadow-DOM widget by viewport coo
   // fallback. The widget host sits at left:200px top:150px sized 300x50, so
   // its center is the deterministic viewport point (350, 175) on the default
   // 1280x720 viewport.
-  const nav = await callOp(ctx.conn, "browser.navigate", {
+  await okOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,
     url: "https://login.poc.test/coords",
   });
-  ctx.opResponses.push(nav.raw);
-  expect(nav.ok).toBe(true);
-  const before = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(before.raw);
-  expect(before.ok).toBe(true);
-  const beforeText = String(before.result?.snapshot ?? "");
+  const before = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  const beforeText = snapshotText(before);
   expect(beforeText).toContain("not-clicked");
   // The closed shadow root is absent from the aria snapshot — no ref exists
   // for the widget (the exact gap click_at fills).
   expect(beforeText).not.toContain("Verify you are human");
   expect(before.raw).not.toContain("Verify you are human");
-  const click = await callOp(ctx.conn, "browser.act", {
+  const click = await okOp(ctx.conn, "browser.act", {
     sessionId: ctx.sessionId,
     action: "click_at",
     x: 350,
     y: 175,
   });
-  ctx.opResponses.push(click.raw);
-  expect(click.ok).toBe(true);
   expect(click.result?.urlChanged).toBe(false);
-  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(after.raw);
-  expect(after.ok).toBe(true);
+  const after = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
   // The coordinate click landed on the shadow widget and flipped the state.
-  expect(String(after.result?.snapshot ?? "")).toContain("shadow-widget-clicked");
+  expect(snapshotText(after)).toContain("shadow-widget-clicked");
   // Out-of-viewport coordinates are refused by the navigator (fail closed —
   // the DTO cap of 100000 passes, the live viewport check rejects).
-  const outside = await callOp(ctx.conn, "browser.act", {
+  await errOp(ctx.conn, "browser.act", {
     sessionId: ctx.sessionId,
     action: "click_at",
     x: 99_999,
     y: 99_999,
   });
-  ctx.opResponses.push(outside.raw);
-  expect(outside.ok).toBe(false);
   // Negative coordinates are refused by the Hub DTO with bad_request.
-  const negative = await callOp(ctx.conn, "browser.act", {
+  await errCodeOp(ctx.conn, "browser.act", "bad_request", {
     sessionId: ctx.sessionId,
     action: "click_at",
     x: -5,
     y: 10,
   });
-  ctx.opResponses.push(negative.raw);
-  expect(negative.ok).toBe(false);
-  expect(negative.code).toBe("bad_request");
   // ref + click_at is a companion conflict — bad_request.
-  const conflict = await callOp(ctx.conn, "browser.act", {
+  await errCodeOp(ctx.conn, "browser.act", "bad_request", {
     sessionId: ctx.sessionId,
     action: "click_at",
     x: 350,
     y: 175,
     ref: "e1",
   });
-  ctx.opResponses.push(conflict.raw);
-  expect(conflict.ok).toBe(false);
-  expect(conflict.code).toBe("bad_request");
   // The page state is unchanged by the refused calls.
-  const finalSnap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(finalSnap.raw);
-  expect(String(finalSnap.result?.snapshot ?? "")).toContain("shadow-widget-clicked");
+  const finalSnap = await op(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  expect(snapshotText(finalSnap)).toContain("shadow-widget-clicked");
   // Restore the login page for the following tests.
-  const back = await callOp(ctx.conn, "browser.navigate", {
-    sessionId: ctx.sessionId,
-    url: TARGET_URL,
-  });
-  ctx.opResponses.push(back.raw);
-  expect(back.ok).toBe(true);
+  await okOp(ctx.conn, "browser.navigate", { sessionId: ctx.sessionId, url: TARGET_URL });
 });
 
 // ---------------------------------------------------------------------------
@@ -555,33 +512,25 @@ test("op: browser.act drag ref->ref moves the slider thumb to the maximum", asyn
   // value 0, MAX marker centered at (550,212)). Dragging the thumb ref onto
   // the MAX marker ref clamps the thumb at the track's right end, so the
   // light-DOM state line reads "slider-value: 100".
-  const nav = await callOp(ctx.conn, "browser.navigate", {
+  await okOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,
     url: "https://login.poc.test/drag-slider",
   });
-  ctx.opResponses.push(nav.raw);
-  expect(nav.ok).toBe(true);
-  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(snap.raw);
-  expect(snap.ok).toBe(true);
-  const text = String(snap.result?.snapshot ?? "");
+  const snap = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  const text = snapshotText(snap);
   expect(text).toContain("slider-value: 0");
   const thumbRef = /slider "Slider thumb"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(text)?.[1];
   const maxRef = /button "Slider maximum"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(text)?.[1];
   expect(thumbRef).toBeDefined();
   expect(maxRef).toBeDefined();
-  const drag = await callOp(ctx.conn, "browser.act", {
+  await okOp(ctx.conn, "browser.act", {
     sessionId: ctx.sessionId,
     action: "drag",
     from: { ref: thumbRef },
     to: { ref: maxRef },
   });
-  ctx.opResponses.push(drag.raw);
-  expect(drag.ok).toBe(true);
-  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(after.raw);
-  expect(after.ok).toBe(true);
-  expect(String(after.result?.snapshot ?? "")).toContain("slider-value: 100");
+  const after = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  expect(snapshotText(after)).toContain("slider-value: 100");
 });
 
 test("op: browser.act drag coords->coords drags a closed-shadow-DOM widget", async () => {
@@ -589,28 +538,20 @@ test("op: browser.act drag coords->coords drags a closed-shadow-DOM widget", asy
   // live in a CLOSED shadow root (absent from the aria snapshot — no refs
   // exist), at deterministic centers (230,330) -> (470,330) on the default
   // 1280x720 viewport. Only a coordinate-mode drag can reach them.
-  const nav = await callOp(ctx.conn, "browser.navigate", {
+  await okOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,
     url: "https://login.poc.test/drag-shadow",
   });
-  ctx.opResponses.push(nav.raw);
-  expect(nav.ok).toBe(true);
-  const before = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(before.raw);
-  expect(before.ok).toBe(true);
-  expect(String(before.result?.snapshot ?? "")).toContain("shadow-drag-pending");
-  const drag = await callOp(ctx.conn, "browser.act", {
+  const before = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  expect(snapshotText(before)).toContain("shadow-drag-pending");
+  await okOp(ctx.conn, "browser.act", {
     sessionId: ctx.sessionId,
     action: "drag",
     from: { x: DRAG_SHADOW_KNOB.x, y: DRAG_SHADOW_KNOB.y },
     to: { x: DRAG_SHADOW_PAD.x, y: DRAG_SHADOW_PAD.y },
   });
-  ctx.opResponses.push(drag.raw);
-  expect(drag.ok).toBe(true);
-  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(after.raw);
-  expect(after.ok).toBe(true);
-  expect(String(after.result?.snapshot ?? "")).toContain("shadow-widget-dragged");
+  const after = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  expect(snapshotText(after)).toContain("shadow-widget-dragged");
 });
 
 test("op: browser.act drag with steps and a mixed ref->coords endpoint drops the chip", async () => {
@@ -618,32 +559,24 @@ test("op: browser.act drag with steps and a mixed ref->coords endpoint drops the
   // mouse events): the chip ref is the source, the drop-zone center
   // (500,460) is the coordinate destination, and steps is the optional
   // 1..64 hint.
-  const nav = await callOp(ctx.conn, "browser.navigate", {
+  await okOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,
     url: "https://login.poc.test/drag-drop",
   });
-  ctx.opResponses.push(nav.raw);
-  expect(nav.ok).toBe(true);
-  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(snap.raw);
-  expect(snap.ok).toBe(true);
-  const text = String(snap.result?.snapshot ?? "");
+  const snap = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  const text = snapshotText(snap);
   expect(text).toContain("drop-state: idle");
   const chipRef = /button "Draggable chip"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(text)?.[1];
   expect(chipRef).toBeDefined();
-  const drag = await callOp(ctx.conn, "browser.act", {
+  await okOp(ctx.conn, "browser.act", {
     sessionId: ctx.sessionId,
     action: "drag",
     from: { ref: chipRef },
     to: { x: DRAG_DROP_ZONE.x, y: DRAG_DROP_ZONE.y },
     steps: 12,
   });
-  ctx.opResponses.push(drag.raw);
-  expect(drag.ok).toBe(true);
-  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(after.raw);
-  expect(after.ok).toBe(true);
-  expect(String(after.result?.snapshot ?? "")).toContain("drop-state: dropped");
+  const after = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  expect(snapshotText(after)).toContain("drop-state: dropped");
 });
 
 test("op: browser.act drag inside an iframe with frame-qualified refs", async () => {
@@ -651,33 +584,25 @@ test("op: browser.act drag inside an iframe with frame-qualified refs", async ()
   // a draggable source and a drop target; their refs are frame-qualified
   // (fNeN). A drop inside the child updates the PARENT page's state line
   // directly (same-origin) to "frame-drag-dropped".
-  const nav = await callOp(ctx.conn, "browser.navigate", {
+  await okOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,
     url: "https://login.poc.test/frame-drag",
   });
-  ctx.opResponses.push(nav.raw);
-  expect(nav.ok).toBe(true);
-  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(snap.raw);
-  expect(snap.ok).toBe(true);
-  const text = String(snap.result?.snapshot ?? "");
+  const snap = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  const text = snapshotText(snap);
   expect(text).toContain("frame-drag-pending");
   const srcRef = /button "Child drag source"[^\n]*\[ref=(f\d+e\d+)\]/.exec(text)?.[1];
   const dstRef = /button "Child drop target"[^\n]*\[ref=(f\d+e\d+)\]/.exec(text)?.[1];
   expect(srcRef).toBeDefined();
   expect(dstRef).toBeDefined();
-  const drag = await callOp(ctx.conn, "browser.act", {
+  await okOp(ctx.conn, "browser.act", {
     sessionId: ctx.sessionId,
     action: "drag",
     from: { ref: srcRef },
     to: { ref: dstRef },
   });
-  ctx.opResponses.push(drag.raw);
-  expect(drag.ok).toBe(true);
-  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(after.raw);
-  expect(after.ok).toBe(true);
-  expect(String(after.result?.snapshot ?? "")).toContain("frame-drag-dropped");
+  const after = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  expect(snapshotText(after)).toContain("frame-drag-dropped");
 });
 
 test("op: browser.act drag rejects malformed endpoint and companion combinations", async () => {
@@ -685,83 +610,62 @@ test("op: browser.act drag rejects malformed endpoint and companion combinations
   // Hub-DTO bad_request (never reaches the navigator) except the
   // out-of-viewport case, which the navigator fail-closes against the live
   // viewport with drag_out_of_viewport.
-  const noTo = await callOp(ctx.conn, "browser.act", {
+  await errCodeOp(ctx.conn, "browser.act", "bad_request", {
     sessionId: ctx.sessionId,
     action: "drag",
     from: { x: 10, y: 10 },
   });
-  ctx.opResponses.push(noTo.raw);
-  expect(noTo.ok).toBe(false);
-  expect(noTo.code).toBe("bad_request");
 
   // One endpoint mixing ref + x/y.
-  const mixed = await callOp(ctx.conn, "browser.act", {
+  await errCodeOp(ctx.conn, "browser.act", "bad_request", {
     sessionId: ctx.sessionId,
     action: "drag",
     from: { ref: "e1", x: 10, y: 10 },
     to: { x: 20, y: 20 },
   });
-  ctx.opResponses.push(mixed.raw);
-  expect(mixed.ok).toBe(false);
-  expect(mixed.code).toBe("bad_request");
 
   // Negative endpoint coordinates are refused by the DTO (0..100000 wire cap).
-  const negative = await callOp(ctx.conn, "browser.act", {
+  await errCodeOp(ctx.conn, "browser.act", "bad_request", {
     sessionId: ctx.sessionId,
     action: "drag",
     from: { x: -5, y: 10 },
     to: { x: 20, y: 20 },
   });
-  ctx.opResponses.push(negative.raw);
-  expect(negative.ok).toBe(false);
-  expect(negative.code).toBe("bad_request");
 
   // Out-of-viewport coordinates pass the DTO cap but fail the navigator's
   // live viewport check.
-  const outside = await callOp(ctx.conn, "browser.act", {
+  await errCodeOp(ctx.conn, "browser.act", "drag_out_of_viewport", {
     sessionId: ctx.sessionId,
     action: "drag",
     from: { x: 99_999, y: 99_999 },
     to: { x: 10, y: 10 },
   });
-  ctx.opResponses.push(outside.raw);
-  expect(outside.ok).toBe(false);
-  expect(outside.code).toBe("drag_out_of_viewport");
 
   // from/to on a non-drag action.
-  const onClick = await callOp(ctx.conn, "browser.act", {
+  await errCodeOp(ctx.conn, "browser.act", "bad_request", {
     sessionId: ctx.sessionId,
     action: "click",
     ref: "e1",
     from: { x: 10, y: 10 },
     to: { x: 20, y: 20 },
   });
-  ctx.opResponses.push(onClick.raw);
-  expect(onClick.ok).toBe(false);
-  expect(onClick.code).toBe("bad_request");
 
   // steps on a non-drag action.
-  const stepsOnClick = await callOp(ctx.conn, "browser.act", {
+  await errCodeOp(ctx.conn, "browser.act", "bad_request", {
     sessionId: ctx.sessionId,
     action: "click",
     ref: "e1",
     steps: 5,
   });
-  ctx.opResponses.push(stepsOnClick.raw);
-  expect(stepsOnClick.ok).toBe(false);
-  expect(stepsOnClick.code).toBe("bad_request");
 
   // drag with a top-level ref (drag forbids ref/text/key/x/y).
-  const topRef = await callOp(ctx.conn, "browser.act", {
+  await errCodeOp(ctx.conn, "browser.act", "bad_request", {
     sessionId: ctx.sessionId,
     action: "drag",
     ref: "e1",
     from: { x: 10, y: 10 },
     to: { x: 20, y: 20 },
   });
-  ctx.opResponses.push(topRef.raw);
-  expect(topRef.ok).toBe(false);
-  expect(topRef.code).toBe("bad_request");
 });
 
 test("op: browser.reload re-requests the document, increments the counter and preserves cookies", async () => {
@@ -769,41 +673,31 @@ test("op: browser.reload re-requests the document, increments the counter and pr
   // it, plus whether the REQUEST carried the persistent marker cookie set on
   // the first visit — so the test proves both the re-request and cookie
   // survival across browser.reload.
-  const nav = await callOp(ctx.conn, "browser.navigate", {
+  await okOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,
     url: "https://login.poc.test/reload-counter",
   });
-  ctx.opResponses.push(nav.raw);
-  expect(nav.ok).toBe(true);
-  const before = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(before.raw);
-  expect(before.ok).toBe(true);
-  const beforeText = String(before.result?.snapshot ?? "");
+  const before = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  const beforeText = snapshotText(before);
   const countBefore = Number(/reload-count: (\d+)/.exec(beforeText)?.[1]);
   expect(Number.isInteger(countBefore)).toBe(true);
   expect(beforeText).toMatch(/reload-cookie: (absent|present)/);
 
-  const reload = await callOp(ctx.conn, "browser.reload", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(reload.raw);
-  expect(reload.ok).toBe(true);
+  await okOp(ctx.conn, "browser.reload", { sessionId: ctx.sessionId });
 
-  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(after.raw);
-  expect(after.ok).toBe(true);
-  const afterText = String(after.result?.snapshot ?? "");
+  const after = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  const afterText = snapshotText(after);
   // The reload re-requested the document (counter incremented) ...
   expect(afterText).toContain(`reload-count: ${countBefore + 1}`);
   // ... and the persistent marker cookie survived (sent on the new request).
   expect(afterText).toContain("reload-cookie: present");
 
   // includeSnapshot rides the post-reload capture in the result.
-  const reloadSnap = await callOp(ctx.conn, "browser.reload", {
+  const reloadSnap = await okOp(ctx.conn, "browser.reload", {
     sessionId: ctx.sessionId,
     includeSnapshot: true,
   });
-  ctx.opResponses.push(reloadSnap.raw);
-  expect(reloadSnap.ok).toBe(true);
-  expect(String(reloadSnap.result?.snapshot ?? "")).toContain(`reload-count: ${countBefore + 2}`);
+  expect(snapshotText(reloadSnap)).toContain(`reload-count: ${countBefore + 2}`);
 });
 
 test("op: browser.reload on a fresh about:blank session is refused with not_allowed", async () => {
@@ -812,13 +706,9 @@ test("op: browser.reload on a fresh about:blank session is refused with not_allo
   // page.reload happens (no goto(currentUrl) fallback either).
   const { sessionId: sid } = await openSession();
   try {
-    const reload = await callOp(ctx.conn, "browser.reload", { sessionId: sid });
-    ctx.opResponses.push(reload.raw);
-    expect(reload.ok).toBe(false);
-    expect(reload.code).toBe("not_allowed");
+    await errCodeOp(ctx.conn, "browser.reload", "not_allowed", { sessionId: sid });
   } finally {
-    const close = await callOp(ctx.conn, "browser.close", { sessionId: sid });
-    ctx.opResponses.push(close.raw);
+    await op(ctx.conn, "browser.close", { sessionId: sid });
     removeGrant(sid);
     await waitForTunnelDown(sid, 60_000);
   }
@@ -829,41 +719,26 @@ test("op: browser.reload of the /reload-404 fixture reflects the post-reload sta
   // reload lands on the OPPOSITE status of the initial navigation. A 4xx
   // error page is a SUCCESSFUL navigation/reload carrying httpStatus (the
   // round-5 contract), not a generic navigator error.
-  const nav = await callOp(ctx.conn, "browser.navigate", {
+  await okOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,
     url: "https://login.poc.test/reload-404",
   });
-  ctx.opResponses.push(nav.raw);
-  expect(nav.ok).toBe(true);
-  const before = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(before.raw);
-  expect(before.ok).toBe(true);
-  const beforeText = String(before.result?.snapshot ?? "");
+  const before = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  const beforeText = snapshotText(before);
   const first = /reload-404-visit: (\d+) status (ok|missing)/.exec(beforeText);
   expect(first).not.toBeNull();
   const visit = Number(first?.[1]);
   const expectedStatus = first?.[2] === "ok" ? 404 : 200;
   const expectedMarker = expectedStatus === 404 ? "missing" : "ok";
 
-  const reload = await callOp(ctx.conn, "browser.reload", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(reload.raw);
-  expect(reload.ok).toBe(true);
+  const reload = await okOp(ctx.conn, "browser.reload", { sessionId: ctx.sessionId });
   // The result reflects the POST-reload response, not the pre-reload one.
   expect(reload.result?.httpStatus).toBe(expectedStatus);
 
-  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(after.raw);
-  expect(after.ok).toBe(true);
-  expect(String(after.result?.snapshot ?? "")).toContain(
-    `reload-404-visit: ${visit + 1} status ${expectedMarker}`,
-  );
+  const after = await okOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  expect(snapshotText(after)).toContain(`reload-404-visit: ${visit + 1} status ${expectedMarker}`);
   // Restore the login page for the following tests.
-  const back = await callOp(ctx.conn, "browser.navigate", {
-    sessionId: ctx.sessionId,
-    url: TARGET_URL,
-  });
-  ctx.opResponses.push(back.raw);
-  expect(back.ok).toBe(true);
+  await okOp(ctx.conn, "browser.navigate", { sessionId: ctx.sessionId, url: TARGET_URL });
 });
 
 test("screenshot on /frame-loading succeeds despite the never-committing /hang iframe (disclosure masking intact)", async () => {
@@ -878,38 +753,30 @@ test("screenshot on /frame-loading succeeds despite the never-committing /hang i
   // masking and the reveal scans stay intact for every capturable frame.
   const { sessionId: sid } = await openSession();
   try {
-    const nav = await callOp(ctx.conn, "browser.navigate", {
+    await okOp(ctx.conn, "browser.navigate", {
       sessionId: sid,
       url: "https://login.poc.test/frame-loading",
     });
-    ctx.opResponses.push(nav.raw);
-    expect(nav.ok).toBe(true);
     // Let the post-load script append the /hang iframe and start its
     // (never-committing) navigation.
     await sleep(3000);
 
-    const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
-    ctx.opResponses.push(snap.raw);
-    expect(snap.ok).toBe(true);
-    const snapText = String(snap.result?.snapshot ?? "");
+    const snap = await okOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    const snapText = snapshotText(snap);
     const mainPassRef = /textbox "Main password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(snapText)?.[1];
     expect(mainPassRef).toBeDefined();
 
     // Fill the wrong-password secret into the MAIN frame password input.
-    const fill = await callOp(ctx.conn, "browser.fill_secret", {
+    const fill = await okOp(ctx.conn, "browser.fill_secret", {
       sessionId: sid,
       secretKey: "poc-login-wrong",
       ref: mainPassRef as string,
       field: "password",
     });
-    ctx.opResponses.push(fill.raw);
-    expect(fill.ok).toBe(true);
     expect(JSON.stringify(fill.result?.filled)).toContain("password");
 
     // Core regression: this answered 500 navigator_error pre-fix.
-    const shot = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
-    ctx.opResponses.push(shot.raw);
-    expect(shot.ok).toBe(true);
+    const shot = await okOp(ctx.conn, "browser.screenshot", { sessionId: sid });
     expect(shot.result?.mimeType).toBe("image/jpeg");
     // The main driver advertises NO browser_direct_media_v1 capability, so
     // the Hub answers the legacy inline base64.
@@ -920,9 +787,8 @@ test("screenshot on /frame-loading succeeds despite the never-committing /hang i
     // The capturable CHILD frame is still protected: fill its password
     // input via the frame-qualified ref, reveal it with the in-frame
     // toggle, and the reveal scan must block the screenshot.
-    const snap2 = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
-    ctx.opResponses.push(snap2.raw);
-    const snapText2 = String(snap2.result?.snapshot ?? "");
+    const snap2 = await op(ctx.conn, "browser.snapshot", { sessionId: sid });
+    const snapText2 = snapshotText(snap2);
     const childPassRef = /textbox "Child password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
       snapText2,
     )?.[1];
@@ -931,52 +797,44 @@ test("screenshot on /frame-loading succeeds despite the never-committing /hang i
     )?.[1];
     expect(childPassRef).toBeDefined();
     expect(childToggleRef).toBeDefined();
-    const fillChild = await callOp(ctx.conn, "browser.fill_secret", {
+    await okOp(ctx.conn, "browser.fill_secret", {
       sessionId: sid,
       secretKey: "poc-login-wrong",
       ref: childPassRef as string,
       field: "password",
     });
-    ctx.opResponses.push(fillChild.raw);
-    expect(fillChild.ok).toBe(true);
-    const showChild = await callOp(ctx.conn, "browser.act", {
+    await okOp(ctx.conn, "browser.act", {
       sessionId: sid,
       action: "click",
       ref: childToggleRef as string,
     });
-    ctx.opResponses.push(showChild.raw);
-    expect(showChild.ok).toBe(true);
     await sleep(500);
 
-    const shotBlocked = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
-    ctx.opResponses.push(shotBlocked.raw);
-    expect(shotBlocked.ok).toBe(false);
-    expect(shotBlocked.code).toBe("screenshot_blocked_sensitive");
+    const shotBlocked = await errCodeOp(
+      ctx.conn,
+      "browser.screenshot",
+      "screenshot_blocked_sensitive",
+      { sessionId: sid },
+    );
     expect(shotBlocked.raw).not.toContain("wrong-password-for-e2e");
 
     // While the password is revealed, snapshots are blocked by the
     // round-3 reveal gate too (no plaintext snapshot leak); use the existing
     // toggle ref to hide it again, then the screenshot succeeds once more.
-    const snap3 = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
-    ctx.opResponses.push(snap3.raw);
-    expect(snap3.ok).toBe(false);
-    expect(snap3.code).toBe("snapshot_blocked_sensitive");
+    const snap3 = await errCodeOp(ctx.conn, "browser.snapshot", "snapshot_blocked_sensitive", {
+      sessionId: sid,
+    });
     expect(snap3.raw).not.toContain("wrong-password-for-e2e");
-    const hideChild = await callOp(ctx.conn, "browser.act", {
+    await okOp(ctx.conn, "browser.act", {
       sessionId: sid,
       action: "click",
       ref: childToggleRef as string,
     });
-    ctx.opResponses.push(hideChild.raw);
-    expect(hideChild.ok).toBe(true);
     await sleep(500);
-    const shot2 = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
-    ctx.opResponses.push(shot2.raw);
-    expect(shot2.ok).toBe(true);
+    const shot2 = await okOp(ctx.conn, "browser.screenshot", { sessionId: sid });
     expect(shot2.raw).not.toContain("wrong-password-for-e2e");
   } finally {
-    const close = await callOp(ctx.conn, "browser.close", { sessionId: sid });
-    ctx.opResponses.push(close.raw);
+    await op(ctx.conn, "browser.close", { sessionId: sid });
     removeGrant(sid);
     await waitForTunnelDown(sid, 60_000);
   }
@@ -1004,57 +862,45 @@ test("screenshot disclosure: failed-login inline error, reveal block, hide/navig
 
   try {
     // Navigate to the JS-driven inline login page.
-    const nav = await callOp(ctx.conn, "browser.navigate", {
+    await okOp(ctx.conn, "browser.navigate", {
       sessionId: sid,
       url: "https://login.poc.test/inline",
     });
-    ctx.opResponses.push(nav.raw);
-    expect(nav.ok).toBe(true);
 
     // Snapshot to get the form refs.
-    const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
-    ctx.opResponses.push(snap.raw);
-    expect(snap.ok).toBe(true);
-    const snapText = String(snap.result?.snapshot ?? "");
+    const snap = await okOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    const snapText = snapshotText(snap);
     const submitRef = /button "Log in"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(snapText)?.[1];
     const toggleRef = /button "Show password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(snapText)?.[1];
     expect(submitRef).toBeDefined();
     expect(toggleRef).toBeDefined();
 
     // Fill the WRONG-password secret.
-    const fill = await callOp(ctx.conn, "browser.fill_secret", {
+    const fill = await okOp(ctx.conn, "browser.fill_secret", {
       sessionId: sid,
       secretKey: "poc-login-wrong",
     });
-    ctx.opResponses.push(fill.raw);
-    expect(fill.ok).toBe(true);
     expect(JSON.stringify(fill.result?.filled)).toContain("password");
 
     // (1) Submit -> failed login -> inline error WITHOUT navigation.
-    const click = await callOp(ctx.conn, "browser.act", {
+    const click = await okOp(ctx.conn, "browser.act", {
       sessionId: sid,
       action: "click",
       ref: submitRef as string,
     });
-    ctx.opResponses.push(click.raw);
-    expect(click.ok).toBe(true);
     // The login fetch is async — wait for the inline error to render.
     await sleep(1500);
     // The URL must NOT have changed (same document, no navigation).
     expect(click.result?.urlChanged).toBe(false);
 
     // Verify the inline error is visible in a fresh snapshot.
-    const snapErr = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
-    ctx.opResponses.push(snapErr.raw);
-    expect(snapErr.ok).toBe(true);
-    expect(String(snapErr.result?.snapshot ?? "")).toContain("Invalid username or password");
+    const snapErr = await okOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    expect(snapshotText(snapErr)).toContain("Invalid username or password");
 
     // Screenshot SUCCEEDS: the password field is still type=password
     // (masked by the navigator), the inline error text is visible but does
     // not contain the password.
-    const shot1 = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
-    ctx.opResponses.push(shot1.raw);
-    expect(shot1.ok).toBe(true);
+    const shot1 = await okOp(ctx.conn, "browser.screenshot", { sessionId: sid });
     expect(shot1.result?.mimeType).toBe("image/jpeg");
     // The main driver advertises NO browser_direct_media_v1 capability, so
     // the Hub answers the legacy inline base64 (fallback path pinned).
@@ -1063,82 +909,64 @@ test("screenshot disclosure: failed-login inline error, reveal block, hide/navig
 
     // (2) Show password -> input flips to type=text -> screenshot BLOCKED.
     // Re-snapshot for a fresh toggle ref (the submit changed the page).
-    const snap2 = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
-    ctx.opResponses.push(snap2.raw);
+    const snap2 = await op(ctx.conn, "browser.snapshot", { sessionId: sid });
     const toggleRef2 = /button "Show password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
-      String(snap2.result?.snapshot ?? ""),
+      snapshotText(snap2),
     )?.[1];
     expect(toggleRef2).toBeDefined();
-    const toggle = await callOp(ctx.conn, "browser.act", {
+    await okOp(ctx.conn, "browser.act", {
       sessionId: sid,
       action: "click",
       ref: toggleRef2 as string,
     });
-    ctx.opResponses.push(toggle.raw);
-    expect(toggle.ok).toBe(true);
 
-    const shotBlocked = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
-    ctx.opResponses.push(shotBlocked.raw);
-    expect(shotBlocked.ok).toBe(false);
-    expect(shotBlocked.code).toBe("screenshot_blocked_sensitive");
+    const shotBlocked = await errCodeOp(
+      ctx.conn,
+      "browser.screenshot",
+      "screenshot_blocked_sensitive",
+      { sessionId: sid },
+    );
     // No password material in the error response.
     expect(shotBlocked.raw).not.toContain("wrong-password-for-e2e");
 
     // (3) While revealed, snapshots are refused by the reveal gate too;
     // click the existing toggle ref again to hide, then screenshot SUCCEEDS.
-    const snap3 = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
-    ctx.opResponses.push(snap3.raw);
-    expect(snap3.ok).toBe(false);
-    expect(snap3.code).toBe("snapshot_blocked_sensitive");
+    const snap3 = await errCodeOp(ctx.conn, "browser.snapshot", "snapshot_blocked_sensitive", {
+      sessionId: sid,
+    });
     expect(snap3.raw).not.toContain("wrong-password-for-e2e");
-    const hide = await callOp(ctx.conn, "browser.act", {
+    await okOp(ctx.conn, "browser.act", {
       sessionId: sid,
       action: "click",
       ref: toggleRef2 as string,
     });
-    ctx.opResponses.push(hide.raw);
-    expect(hide.ok).toBe(true);
 
-    const shot2 = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
-    ctx.opResponses.push(shot2.raw);
-    expect(shot2.ok).toBe(true);
+    await okOp(ctx.conn, "browser.screenshot", { sessionId: sid });
 
     // (4) Reveal again, then navigate away -> injectedPasswords cleared on
     // document change -> screenshot SUCCEEDS on the new page.
-    const snap4 = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
-    ctx.opResponses.push(snap4.raw);
+    const snap4 = await op(ctx.conn, "browser.snapshot", { sessionId: sid });
     const showRef2 = /button "Show password"[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
-      String(snap4.result?.snapshot ?? ""),
+      snapshotText(snap4),
     )?.[1];
     expect(showRef2).toBeDefined();
-    const show2 = await callOp(ctx.conn, "browser.act", {
+    await okOp(ctx.conn, "browser.act", {
       sessionId: sid,
       action: "click",
       ref: showRef2 as string,
     });
-    ctx.opResponses.push(show2.raw);
-    expect(show2.ok).toBe(true);
 
     // Confirm it is blocked again while revealed.
-    const shotBlocked2 = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
-    ctx.opResponses.push(shotBlocked2.raw);
-    expect(shotBlocked2.ok).toBe(false);
-    expect(shotBlocked2.code).toBe("screenshot_blocked_sensitive");
+    await errCodeOp(ctx.conn, "browser.screenshot", "screenshot_blocked_sensitive", {
+      sessionId: sid,
+    });
 
     // Navigate away (real document change) -> protection clears.
-    const navAway = await callOp(ctx.conn, "browser.navigate", {
-      sessionId: sid,
-      url: TARGET_URL,
-    });
-    ctx.opResponses.push(navAway.raw);
-    expect(navAway.ok).toBe(true);
+    await okOp(ctx.conn, "browser.navigate", { sessionId: sid, url: TARGET_URL });
 
-    const shot3 = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
-    ctx.opResponses.push(shot3.raw);
-    expect(shot3.ok).toBe(true);
+    await okOp(ctx.conn, "browser.screenshot", { sessionId: sid });
   } finally {
-    const close = await callOp(ctx.conn, "browser.close", { sessionId: sid });
-    ctx.opResponses.push(close.raw);
+    await op(ctx.conn, "browser.close", { sessionId: sid });
     removeGrant(sid);
     await waitForTunnelDown(sid, 60_000);
   }
@@ -1160,51 +988,37 @@ test("snapshot disclosure: a page mirroring the filled password into visible tex
   const sid = sessionId;
 
   try {
-    const nav = await callOp(ctx.conn, "browser.navigate", {
+    await okOp(ctx.conn, "browser.navigate", {
       sessionId: sid,
       url: "https://login.poc.test/mirror",
     });
-    ctx.opResponses.push(nav.raw);
-    expect(nav.ok).toBe(true);
 
     // Generic fill of the wrong-password secret (created in beforeAll).
-    const fill = await callOp(ctx.conn, "browser.fill_secret", {
+    const fill = await okOp(ctx.conn, "browser.fill_secret", {
       sessionId: sid,
       secretKey: "poc-login-wrong",
     });
-    ctx.opResponses.push(fill.raw);
-    expect(fill.ok).toBe(true);
     expect(JSON.stringify(fill.result?.filled)).toContain("password");
 
     // (2) The page JS mirrored the password into the visible span on input.
     // The snapshot must be refused closed — and never contain the password.
-    const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
-    ctx.opResponses.push(snap.raw);
-    expect(snap.ok).toBe(false);
-    expect(snap.code).toBe("snapshot_blocked_sensitive");
+    const snap = await errCodeOp(ctx.conn, "browser.snapshot", "snapshot_blocked_sensitive", {
+      sessionId: sid,
+    });
     expect(snap.raw).not.toContain("wrong-password-for-e2e");
 
     // (3) The screenshot channel is blocked by the same reveal.
-    const shot = await callOp(ctx.conn, "browser.screenshot", { sessionId: sid });
-    ctx.opResponses.push(shot.raw);
-    expect(shot.ok).toBe(false);
-    expect(shot.code).toBe("screenshot_blocked_sensitive");
+    const shot = await errCodeOp(ctx.conn, "browser.screenshot", "screenshot_blocked_sensitive", {
+      sessionId: sid,
+    });
     expect(shot.raw).not.toContain("wrong-password-for-e2e");
 
     // (4) Navigate away (real document change) -> protection clears.
-    const navAway = await callOp(ctx.conn, "browser.navigate", {
-      sessionId: sid,
-      url: TARGET_URL,
-    });
-    ctx.opResponses.push(navAway.raw);
-    expect(navAway.ok).toBe(true);
+    await okOp(ctx.conn, "browser.navigate", { sessionId: sid, url: TARGET_URL });
 
-    const snap2 = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
-    ctx.opResponses.push(snap2.raw);
-    expect(snap2.ok).toBe(true);
+    await okOp(ctx.conn, "browser.snapshot", { sessionId: sid });
   } finally {
-    const close = await callOp(ctx.conn, "browser.close", { sessionId: sid });
-    ctx.opResponses.push(close.raw);
+    await op(ctx.conn, "browser.close", { sessionId: sid });
     removeGrant(sid);
     await waitForTunnelDown(sid, 60_000);
   }
@@ -1227,22 +1041,16 @@ test("media: browser_screenshot via the direct :9444 artifact path (browser_dire
     capabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY],
   });
   try {
-    const open = await callOp(conn2, "browser.open", {});
-    ctx.opResponses.push(open.raw);
-    expect(open.ok).toBe(true);
+    const open = await okOp(conn2, "browser.open", {});
     const sid = open.result?.sessionId as string;
     const grant = open.result?.grant as unknown as EgressGrant;
     expect(grant?.sessionId).toBe(sid);
     writeGrant(sid, grant);
     await waitForTunnelReady(sid, 90_000);
 
-    const nav = await callOp(conn2, "browser.navigate", { sessionId: sid, url: TARGET_URL });
-    ctx.opResponses.push(nav.raw);
-    expect(nav.ok).toBe(true);
+    await okOp(conn2, "browser.navigate", { sessionId: sid, url: TARGET_URL });
 
-    const shot = await callOp(conn2, "browser.screenshot", { sessionId: sid });
-    ctx.opResponses.push(shot.raw);
-    expect(shot.ok).toBe(true);
+    const shot = await okOp(conn2, "browser.screenshot", { sessionId: sid });
     // Descriptor only — no base64 ever rode the ops frame.
     expect(shot.result?.imageBase64).toBeUndefined();
     const artifact = shot.result?.artifact as MediaArtifactDescriptor;
@@ -1267,9 +1075,7 @@ test("media: browser_screenshot via the direct :9444 artifact path (browser_dire
 
     // After browser.close the navigator session is revoked: the same fetch
     // now answers 410 revoked (tombstone) — the artifact is gone with it.
-    const close = await callOp(conn2, "browser.close", { sessionId: sid });
-    ctx.opResponses.push(close.raw);
-    expect(close.ok).toBe(true);
+    await okOp(conn2, "browser.close", { sessionId: sid });
     removeGrant(sid);
     await waitForTunnelDown(sid, 60_000);
     await expect(fetchArtifactBytes(hostGrant, artifact)).rejects.toMatchObject({
@@ -1294,9 +1100,7 @@ test("downloads: attachment navigation + click download descriptors, :9444 byte 
     capabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY],
   });
   try {
-    const open = await callOp(conn, "browser.open", {});
-    ctx.opResponses.push(open.raw);
-    expect(open.ok).toBe(true);
+    const open = await okOp(conn, "browser.open", {});
     const sid = open.result?.sessionId as string;
     const grant = open.result?.grant as unknown as EgressGrant;
     expect(grant?.sessionId).toBe(sid);
@@ -1306,12 +1110,10 @@ test("downloads: attachment navigation + click download descriptors, :9444 byte 
     // (1) Navigate straight to the attachment route: page.goto rejects with
     // "Download is starting" navigator-side, treated as a SUCCESSFUL
     // navigation carrying the metadata-only download descriptor.
-    const nav = await callOp(conn, "browser.navigate", {
+    const nav = await okOp(conn, "browser.navigate", {
       sessionId: sid,
       url: "https://login.poc.test/download",
     });
-    ctx.opResponses.push(nav.raw);
-    expect(nav.ok).toBe(true);
     const download = nav.result?.download as DownloadArtifactDescriptor | undefined;
     expect(download).toBeDefined();
     expect(download?.filename).toBe("e2e-download.bin");
@@ -1344,9 +1146,7 @@ test("downloads: attachment navigation + click download descriptors, :9444 byte 
     expect(bytes.equals(DOWNLOAD_PAYLOAD)).toBe(true);
 
     // (3) browser.downloads lists the session's recent download descriptors.
-    const list = await callOp(conn, "browser.downloads", { sessionId: sid });
-    ctx.opResponses.push(list.raw);
-    expect(list.ok).toBe(true);
+    const list = await okOp(conn, "browser.downloads", { sessionId: sid });
     const downloads = list.result?.downloads as DownloadArtifactDescriptor[];
     expect(Array.isArray(downloads)).toBe(true);
     expect(downloads.some((d) => d.artifactId === download?.artifactId)).toBe(true);
@@ -1356,18 +1156,14 @@ test("downloads: attachment navigation + click download descriptors, :9444 byte 
     // attachment response with an EMPTY body must answer a SUCCESSFUL
     // navigation carrying httpStatus 404 and NO download descriptor - not
     // the generic navigator_error - and nothing may be ingested.
-    const navMissing = await callOp(conn, "browser.navigate", {
+    const navMissing = await okOp(conn, "browser.navigate", {
       sessionId: sid,
       url: "https://login.poc.test/missing-download",
     });
-    ctx.opResponses.push(navMissing.raw);
-    expect(navMissing.ok).toBe(true);
     expect(navMissing.result?.httpStatus).toBe(404);
     expect(navMissing.result?.url).toBe("https://login.poc.test/missing-download");
     expect(navMissing.result?.download).toBeUndefined();
-    const listAfterMissing = await callOp(conn, "browser.downloads", { sessionId: sid });
-    ctx.opResponses.push(listAfterMissing.raw);
-    expect(listAfterMissing.ok).toBe(true);
+    const listAfterMissing = await okOp(conn, "browser.downloads", { sessionId: sid });
     const downloadsAfterMissing = listAfterMissing.result
       ?.downloads as DownloadArtifactDescriptor[];
     // The ring buffer is unchanged: still exactly the earlier descriptor.
@@ -1379,27 +1175,19 @@ test("downloads: attachment navigation + click download descriptors, :9444 byte 
     // descriptor DIRECTLY to the browser.act result (the attachment response
     // is observed during the action, so act waits event-driven for the
     // download event — no ring-buffer fallback needed for a direct click).
-    const navPage = await callOp(conn, "browser.navigate", {
+    await okOp(conn, "browser.navigate", {
       sessionId: sid,
       url: "https://login.poc.test/download-page",
     });
-    ctx.opResponses.push(navPage.raw);
-    expect(navPage.ok).toBe(true);
-    const snap = await callOp(conn, "browser.snapshot", { sessionId: sid });
-    ctx.opResponses.push(snap.raw);
-    expect(snap.ok).toBe(true);
+    const snap = await okOp(conn, "browser.snapshot", { sessionId: sid });
     // Refs may carry a frame prefix (fNeN) — the suite's established shape.
-    const linkRef = /link[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
-      String(snap.result?.snapshot ?? ""),
-    )?.[1];
+    const linkRef = /link[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(snapshotText(snap))?.[1];
     expect(linkRef).toBeDefined();
-    const click = await callOp(conn, "browser.act", {
+    const click = await okOp(conn, "browser.act", {
       sessionId: sid,
       action: "click",
       ref: linkRef,
     });
-    ctx.opResponses.push(click.raw);
-    expect(click.ok).toBe(true);
     const clickDownload = click.result?.download as DownloadArtifactDescriptor | undefined;
     expect(clickDownload?.filename).toBe("e2e-download.bin");
     expect(clickDownload?.byteLength).toBe(DOWNLOAD_PAYLOAD.length);
@@ -1409,33 +1197,24 @@ test("downloads: attachment navigation + click download descriptors, :9444 byte 
     // /download navigation 1.5 s AFTER the click, so the act result cannot
     // carry the descriptor — the session ring buffer records it and
     // browser.downloads lists it (the async download contract).
-    const navAsync = await callOp(conn, "browser.navigate", {
+    await okOp(conn, "browser.navigate", {
       sessionId: sid,
       url: "https://login.poc.test/async-download",
     });
-    ctx.opResponses.push(navAsync.raw);
-    expect(navAsync.ok).toBe(true);
-    const snapAsync = await callOp(conn, "browser.snapshot", { sessionId: sid });
-    ctx.opResponses.push(snapAsync.raw);
-    expect(snapAsync.ok).toBe(true);
-    const buttonRef = /button[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(
-      String(snapAsync.result?.snapshot ?? ""),
-    )?.[1];
+    const snapAsync = await okOp(conn, "browser.snapshot", { sessionId: sid });
+    const buttonRef = /button[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(snapshotText(snapAsync))?.[1];
     expect(buttonRef).toBeDefined();
-    const asyncClick = await callOp(conn, "browser.act", {
+    const asyncClick = await okOp(conn, "browser.act", {
       sessionId: sid,
       action: "click",
       ref: buttonRef,
     });
-    ctx.opResponses.push(asyncClick.raw);
-    expect(asyncClick.ok).toBe(true);
     // The download fires 1.5 s after the click — after act returned.
     expect(asyncClick.result?.download).toBeUndefined();
     let asyncDownload: DownloadArtifactDescriptor | undefined;
     for (let i = 0; i < 20 && asyncDownload === undefined; i++) {
       await sleep(500);
-      const later = await callOp(conn, "browser.downloads", { sessionId: sid });
-      ctx.opResponses.push(later.raw);
+      const later = await op(conn, "browser.downloads", { sessionId: sid });
       const downloads = (later.result?.downloads ?? []) as DownloadArtifactDescriptor[];
       asyncDownload = downloads.find(
         (d) =>
@@ -1449,9 +1228,7 @@ test("downloads: attachment navigation + click download descriptors, :9444 byte 
 
     // (7) After browser.close the session is revoked: the artifact fetch
     // dies with it (410 revoked tombstone).
-    const close = await callOp(conn, "browser.close", { sessionId: sid });
-    ctx.opResponses.push(close.raw);
-    expect(close.ok).toBe(true);
+    await okOp(conn, "browser.close", { sessionId: sid });
     removeGrant(sid);
     await waitForTunnelDown(sid, 60_000);
     await expect(fetchArtifactBytes(hostGrant, mediaDescriptor)).rejects.toMatchObject({
@@ -1498,21 +1275,15 @@ test("media phase 1: Range 206/416/400 on the direct :9444 artifact path", async
     capabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY],
   });
   try {
-    const open = await callOp(conn, "browser.open", {});
-    ctx.opResponses.push(open.raw);
-    expect(open.ok).toBe(true);
+    const open = await okOp(conn, "browser.open", {});
     const sid = open.result?.sessionId as string;
     const grant = open.result?.grant as unknown as EgressGrant;
     writeGrant(sid, grant);
     await waitForTunnelReady(sid, 90_000);
 
-    const nav = await callOp(conn, "browser.navigate", { sessionId: sid, url: TARGET_URL });
-    ctx.opResponses.push(nav.raw);
-    expect(nav.ok).toBe(true);
+    await okOp(conn, "browser.navigate", { sessionId: sid, url: TARGET_URL });
 
-    const shot = await callOp(conn, "browser.screenshot", { sessionId: sid });
-    ctx.opResponses.push(shot.raw);
-    expect(shot.ok).toBe(true);
+    const shot = await okOp(conn, "browser.screenshot", { sessionId: sid });
     const artifact = shot.result?.artifact as MediaArtifactDescriptor;
     const hostGrant: EgressGrant = {
       ...grant,
@@ -1571,9 +1342,7 @@ test("media phase 1: Range 206/416/400 on the direct :9444 artifact path", async
     ).rejects.toMatchObject({ code: "range_not_satisfiable", httpStatus: 416 });
 
     // After close the session is revoked: ranges answer 410 like whole fetches.
-    const close = await callOp(conn, "browser.close", { sessionId: sid });
-    ctx.opResponses.push(close.raw);
-    expect(close.ok).toBe(true);
+    await okOp(conn, "browser.close", { sessionId: sid });
     removeGrant(sid);
     await waitForTunnelDown(sid, 60_000);
     await expect(
@@ -1592,28 +1361,20 @@ test("media phase 1: recordVideo .webm finalized at close, fetched via :9444 and
     capabilities: [BROWSER_DIRECT_MEDIA_CAPABILITY],
   });
   try {
-    const open = await callOp(conn, "browser.open", { recordVideo: true });
-    ctx.opResponses.push(open.raw);
-    expect(open.ok).toBe(true);
+    const open = await okOp(conn, "browser.open", { recordVideo: true });
     const sid = open.result?.sessionId as string;
     const grant = open.result?.grant as unknown as EgressGrant;
     writeGrant(sid, grant);
     await waitForTunnelReady(sid, 90_000);
 
-    const nav = await callOp(conn, "browser.navigate", { sessionId: sid, url: TARGET_URL });
-    ctx.opResponses.push(nav.raw);
-    expect(nav.ok).toBe(true);
+    await okOp(conn, "browser.navigate", { sessionId: sid, url: TARGET_URL });
     // Let the page record a little, and prove screenshots still work alongside.
     await sleep(3_000);
-    const shot = await callOp(conn, "browser.screenshot", { sessionId: sid });
-    ctx.opResponses.push(shot.raw);
-    expect(shot.ok).toBe(true);
+    const shot = await okOp(conn, "browser.screenshot", { sessionId: sid });
     expect(shot.result?.artifact).toBeDefined();
 
     // Close finalizes the video: the close answer carries the descriptor.
-    const close = await callOp(conn, "browser.close", { sessionId: sid });
-    ctx.opResponses.push(close.raw);
-    expect(close.ok).toBe(true);
+    const close = await okOp(conn, "browser.close", { sessionId: sid });
     const recording = close.result?.recording as MediaArtifactDescriptor | undefined;
     expect(recording).toBeDefined();
     expect(recording?.mimeType).toBe("video/webm");
@@ -1699,13 +1460,10 @@ test("policy: navigation to a non-443 port is refused by the exclave dialer (sin
   // denies it (bad_port → policy_denied 403), which surfaces back through
   // the navigator as not_allowed. Proven via the exclave agent's
   // connect_denied log, not via a Hub-side upfront refusal.
-  const nav = await callOp(ctx.conn, "browser.navigate", {
+  await errCodeOp(ctx.conn, "browser.navigate", "not_allowed", {
     sessionId: ctx.sessionId,
     url: "https://login.poc.test:8443/",
   });
-  ctx.opResponses.push(nav.raw);
-  expect(nav.ok).toBe(false);
-  expect(nav.code).toBe("not_allowed");
   await waitFor(
     async () => compose("logs", "--no-color", "exclave").includes('"port":8443'),
     30_000,
@@ -1722,12 +1480,10 @@ test("policy: redirect to another host is followed and fails at the exclave dial
   // egress — disallowed.example does not resolve, so the dial is denied
   // (resolve_failed) and the navigation fails. The decision and its reason
   // are visible in the exclave agent's connect_denied log.
-  const nav = await callOp(ctx.conn, "browser.navigate", {
+  await errOp(ctx.conn, "browser.navigate", {
     sessionId: ctx.sessionId,
     url: "https://login.poc.test/redirect",
   });
-  ctx.opResponses.push(nav.raw);
-  expect(nav.ok).toBe(false);
   await waitFor(
     async () => compose("logs", "--no-color", "exclave").includes('"host":"disallowed.example"'),
     30_000,
@@ -1736,12 +1492,7 @@ test("policy: redirect to another host is followed and fails at the exclave dial
   const logs = compose("logs", "--no-color", "exclave");
   expect(logs).toContain('"event":"egress.manager.connect_denied"');
   // Restore the login page for the following tests.
-  const back = await callOp(ctx.conn, "browser.navigate", {
-    sessionId: ctx.sessionId,
-    url: TARGET_URL,
-  });
-  ctx.opResponses.push(back.raw);
-  expect(back.ok).toBe(true);
+  await okOp(ctx.conn, "browser.navigate", { sessionId: ctx.sessionId, url: TARGET_URL });
 });
 
 // ---------------------------------------------------------------------------
@@ -1823,9 +1574,7 @@ test("0.9.3: autoScreenshot on_change attaches, dedups, suppresses on sensitive 
   let adoptedNav: OpReply | undefined;
   let lastTooLargeRaw = "";
   for (let attempt = 1; attempt <= MAX_NAV_ATTEMPTS; attempt++) {
-    const open = await callOp(ctx.conn, "browser.open", { autoScreenshot: "on_change" });
-    ctx.opResponses.push(open.raw);
-    expect(open.ok, open.raw).toBe(true);
+    const open = await okOp(ctx.conn, "browser.open", { autoScreenshot: "on_change" });
     const attemptSessionId = open.result?.sessionId as string;
     writeGrant(attemptSessionId, open.result?.grant as Record<string, unknown>);
     let adopted = false;
@@ -1906,12 +1655,7 @@ test("0.9.3: autoScreenshot on_change attaches, dedups, suppresses on sensitive 
     expect(noop.result?.screenshotUnchanged).toBe(true);
 
     // 3. fill_secret: NEVER captures, even with autoScreenshot on_change.
-    const fill = await callOp(ctx.conn, "browser.fill_secret", {
-      sessionId,
-      secretKey: "poc-login",
-    });
-    ctx.opResponses.push(fill.raw);
-    expect(fill.ok).toBe(true);
+    const fill = await okOp(ctx.conn, "browser.fill_secret", { sessionId, secretKey: "poc-login" });
     expect(JSON.stringify(fill.result?.filled)).toContain("password");
     expect(fill.result?.screenshot).toBeUndefined();
     expect(fill.result?.screenshotOmitted).toBeUndefined();
@@ -1919,14 +1663,12 @@ test("0.9.3: autoScreenshot on_change attaches, dedups, suppresses on sensitive 
 
     // 4. act on the password page (password now armed): the automatic
     // capture is suppressed WITHOUT touching pixels.
-    const onPasswordPage = await callOp(ctx.conn, "browser.act", {
+    const onPasswordPage = await okOp(ctx.conn, "browser.act", {
       sessionId,
       action: "click_at",
       x: 1000,
       y: 600,
     });
-    ctx.opResponses.push(onPasswordPage.raw);
-    expect(onPasswordPage.ok).toBe(true);
     expect(onPasswordPage.result?.screenshot).toBeUndefined();
     expect(onPasswordPage.result?.screenshotOmitted).toBe("sensitive_page");
     expect(onPasswordPage.result?.screenshotUnchanged).toBeUndefined();
@@ -1951,8 +1693,7 @@ test("0.9.3: autoScreenshot on_change attaches, dedups, suppresses on sensitive 
       `0.9.3 inline wire bytes: navigate screenshot base64 length=${shot1Base64.length}, bytes=${shot1?.bytes}`,
     );
   } finally {
-    const close = await callOp(ctx.conn, "browser.close", { sessionId });
-    ctx.opResponses.push(close.raw);
+    await op(ctx.conn, "browser.close", { sessionId });
     removeGrant(sessionId);
     await waitForTunnelDown(sessionId, 60_000).catch(() => {});
   }
@@ -2370,9 +2111,7 @@ test("lifecycle: temp browser profile exists during the session", () => {
 });
 
 test("op: browser.close revokes the egress tunnel", async () => {
-  const close = await callOp(ctx.conn, "browser.close", { sessionId: ctx.sessionId });
-  ctx.opResponses.push(close.raw);
-  expect(close.ok).toBe(true);
+  await okOp(ctx.conn, "browser.close", { sessionId: ctx.sessionId });
   // Host side drops the grant file; the agent stops the manager.
   removeGrant(ctx.sessionId);
   // The navigator revokes the ingress session (pool + active streams die).
@@ -2406,19 +2145,15 @@ test("lifecycle: temp browser profile removed after close", async () => {
 test("lifecycle: a new context has no session cookie (private page not logged in)", async () => {
   const { sessionId: session2 } = await openSession();
 
-  const nav2 = await callOp(ctx.conn, "browser.navigate", {
+  const nav2 = await op(ctx.conn, "browser.navigate", {
     sessionId: session2,
     url: "https://login.poc.test/private",
   });
-  ctx.opResponses.push(nav2.raw);
-  const snap3 = await callOp(ctx.conn, "browser.snapshot", { sessionId: session2 });
-  ctx.opResponses.push(snap3.raw);
+  const snap3 = await op(ctx.conn, "browser.snapshot", { sessionId: session2 });
   expect(nav2.ok).toBe(true);
-  expect(String(snap3.result?.snapshot ?? "")).not.toContain("Logged in as alice");
+  expect(snapshotText(snap3)).not.toContain("Logged in as alice");
 
-  const close2 = await callOp(ctx.conn, "browser.close", { sessionId: session2 });
-  ctx.opResponses.push(close2.raw);
-  expect(close2.ok).toBe(true);
+  await okOp(ctx.conn, "browser.close", { sessionId: session2 });
   removeGrant(session2);
   await waitForTunnelDown(session2, 60_000);
 });
@@ -2435,10 +2170,7 @@ test("op: browser.open (crash-test session)", async () => {
 test("lifecycle: navigator restart marks sessions terminated and kills the tunnel", async () => {
   compose("stop", "navigator");
   await sleep(15_000); // health interval 5s + health probe cap 5s; allow two missed beats
-  const snap4 = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.session3 });
-  ctx.opResponses.push(snap4.raw);
-  expect(snap4.ok).toBe(false);
-  expect(snap4.code).toBe("session_terminated");
+  await errCodeOp(ctx.conn, "browser.snapshot", "session_terminated", { sessionId: ctx.session3 });
 
   // While the navigator is down the agent's pool connections are dead and
   // every redial is refused: dial_failed + bounded backoff (NOT fatal — the
@@ -2492,9 +2224,7 @@ test("leak: no cookie value in logs", () => {
 test("a secret policy update via Hub REST force-terminates live browser sessions", async () => {
   // Open a fresh session (the navigator was restarted above and is healthy).
   const { sessionId } = await openSession();
-  const before = await callOp(ctx.conn, "browser.snapshot", { sessionId });
-  ctx.opResponses.push(before.raw);
-  expect(before.ok).toBe(true);
+  await okOp(ctx.conn, "browser.snapshot", { sessionId });
 
   // Find the login secret id through the Hub REST API.
   const list = await hubApi("/api/secrets");
@@ -2513,10 +2243,7 @@ test("a secret policy update via Hub REST force-terminates live browser sessions
 
   // The route awaited the termination inside the request path: the session
   // is gone Hub-side and the navigator context was closed (ingress revoked).
-  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId });
-  ctx.opResponses.push(after.raw);
-  expect(after.ok).toBe(false);
-  expect(after.code).toBe("session_not_found");
+  await errCodeOp(ctx.conn, "browser.snapshot", "session_not_found", { sessionId });
   await waitFor(
     async () =>
       compose("logs", "--no-color", "navigator").includes(
@@ -2569,9 +2296,7 @@ test("stress: repeated open/close leaves no zombie processes and bounded pids (r
   const cycles = Number(process.env.MUZZLE_ZOMBIE_CYCLES ?? 5);
   for (let i = 0; i < cycles; i++) {
     const { sessionId } = await openSession();
-    const close = await callOp(ctx.conn, "browser.close", { sessionId });
-    ctx.opResponses.push(close.raw);
-    expect(close.ok).toBe(true);
+    await okOp(ctx.conn, "browser.close", { sessionId });
     removeGrant(sessionId);
   }
   // Let stragglers exit, then inspect the navigator container. PID 1
@@ -2604,13 +2329,9 @@ test("profile: a saved profile restores the session cookie on reopen (Phase 1)",
   await callOp(ctx.conn, "browser.profile.delete", { profile: profileName });
 
   // --- Session one: open with the profile, log in, close (auto-save) ---
-  const open1 = await callOp(ctx.conn, "browser.open", { profile: profileName });
-  ctx.opResponses.push(open1.raw);
+  const open1 = await op(ctx.conn, "browser.open", { profile: profileName });
   if (!open1.ok) {
-    console.log("---- hub logs (tail) ----");
-    console.log(compose("logs", "--no-color", "--tail", "30", "muzzle"));
-    console.log("---- navigator logs (tail) ----");
-    console.log(compose("logs", "--no-color", "--tail", "30", "navigator"));
+    dumpLogs(30, "muzzle", "navigator");
   }
   expect(open1.ok).toBe(true);
   expect(open1.result?.profile).toBe(profileName);
@@ -2619,38 +2340,18 @@ test("profile: a saved profile restores the session cookie on reopen (Phase 1)",
   writeGrant(session1, open1.result?.grant);
   await waitForTunnelReady(session1, 90_000);
 
-  const nav1 = await callOp(ctx.conn, "browser.navigate", {
-    sessionId: session1,
-    url: TARGET_URL,
-  });
-  ctx.opResponses.push(nav1.raw);
-  expect(nav1.ok).toBe(true);
-  const snap1 = await callOp(ctx.conn, "browser.snapshot", { sessionId: session1 });
-  ctx.opResponses.push(snap1.raw);
-  const submitRef = /button[^\n]*\[ref=(e\d+)\]/.exec(String(snap1.result?.snapshot ?? ""))?.[1];
+  await okOp(ctx.conn, "browser.navigate", { sessionId: session1, url: TARGET_URL });
+  const snap1 = await op(ctx.conn, "browser.snapshot", { sessionId: session1 });
+  const submitRef = /button[^\n]*\[ref=(e\d+)\]/.exec(snapshotText(snap1))?.[1];
   expect(submitRef).toBeDefined();
-  const fill1 = await callOp(ctx.conn, "browser.fill_secret", {
-    sessionId: session1,
-    secretKey: "poc-login",
-  });
-  ctx.opResponses.push(fill1.raw);
-  expect(fill1.ok).toBe(true);
-  const click1 = await callOp(ctx.conn, "browser.act", {
-    sessionId: session1,
-    action: "click",
-    ref: submitRef,
-  });
-  ctx.opResponses.push(click1.raw);
-  expect(click1.ok).toBe(true);
+  await okOp(ctx.conn, "browser.fill_secret", { sessionId: session1, secretKey: "poc-login" });
+  await okOp(ctx.conn, "browser.act", { sessionId: session1, action: "click", ref: submitRef });
   await sleep(1500);
-  const snapLoggedIn = await callOp(ctx.conn, "browser.snapshot", { sessionId: session1 });
-  ctx.opResponses.push(snapLoggedIn.raw);
-  expect(String(snapLoggedIn.result?.snapshot ?? "")).toContain("Logged in as alice");
+  const snapLoggedIn = await op(ctx.conn, "browser.snapshot", { sessionId: session1 });
+  expect(snapshotText(snapLoggedIn)).toContain("Logged in as alice");
 
   // The agent's explicit close is the auto-save path.
-  const close1 = await callOp(ctx.conn, "browser.close", { sessionId: session1 });
-  ctx.opResponses.push(close1.raw);
-  expect(close1.ok).toBe(true);
+  const close1 = await okOp(ctx.conn, "browser.close", { sessionId: session1 });
   if (close1.result?.profileSaved !== true) {
     // Diagnostics for the suite log (the stack is torn down right after a
     // failure, so capture everything HERE): the raw close frame, the profile
@@ -2662,10 +2363,7 @@ test("profile: a saved profile restores the session cookie on reopen (Phase 1)",
       const listAfterClose = await callOp(ctx.conn, "browser.profiles.list", {});
       console.log("---- profiles.list after close ----");
       console.log(listAfterClose.raw);
-      console.log("---- hub logs (tail) ----");
-      console.log(compose("logs", "--no-color", "--tail", "80", "muzzle"));
-      console.log("---- navigator logs (tail) ----");
-      console.log(compose("logs", "--no-color", "--tail", "80", "navigator"));
+      dumpLogs(80, "muzzle", "navigator");
     } catch (diagErr) {
       console.log(`diagnostics capture failed: ${(diagErr as Error).message}`);
     }
@@ -2675,9 +2373,7 @@ test("profile: a saved profile restores the session cookie on reopen (Phase 1)",
   await waitForTunnelDown(session1, 60_000);
 
   // --- Session two: reopen the same profile — the cookie must restore ---
-  const open2 = await callOp(ctx.conn, "browser.open", { profile: profileName });
-  ctx.opResponses.push(open2.raw);
-  expect(open2.ok).toBe(true);
+  const open2 = await okOp(ctx.conn, "browser.open", { profile: profileName });
   expect(open2.result?.profileStatus).toBe("restored");
   const session2 = open2.result?.sessionId as string;
   writeGrant(session2, open2.result?.grant);
@@ -2685,26 +2381,19 @@ test("profile: a saved profile restores the session cookie on reopen (Phase 1)",
 
   // Straight to the protected page — no login flow this time. The session
   // cookie came back from the saved profile, not from a fresh login.
-  const nav2 = await callOp(ctx.conn, "browser.navigate", {
+  await okOp(ctx.conn, "browser.navigate", {
     sessionId: session2,
     url: "https://login.poc.test/private",
   });
-  ctx.opResponses.push(nav2.raw);
-  expect(nav2.ok).toBe(true);
-  const snap2 = await callOp(ctx.conn, "browser.snapshot", { sessionId: session2 });
-  ctx.opResponses.push(snap2.raw);
-  expect(String(snap2.result?.snapshot ?? "")).toContain("Logged in as alice");
+  const snap2 = await op(ctx.conn, "browser.snapshot", { sessionId: session2 });
+  expect(snapshotText(snap2)).toContain("Logged in as alice");
 
-  const close2 = await callOp(ctx.conn, "browser.close", { sessionId: session2 });
-  ctx.opResponses.push(close2.raw);
-  expect(close2.ok).toBe(true);
+  await okOp(ctx.conn, "browser.close", { sessionId: session2 });
   removeGrant(session2);
   await waitForTunnelDown(session2, 60_000);
 
   // Leave no profile behind for the next run.
-  const del = await callOp(ctx.conn, "browser.profile.delete", { profile: profileName });
-  ctx.opResponses.push(del.raw);
-  expect(del.ok).toBe(true);
+  await okOp(ctx.conn, "browser.profile.delete", { profile: profileName });
 });
 
 // ---------------------------------------------------------------------------
@@ -2722,20 +2411,16 @@ test("profile: cookie, localStorage and IndexedDB survive a zero-wait close/reop
   // --- Session one: open with the profile, write all three stores, close
   // with ZERO wait after the writes (the 0.9.21 regression shape: the LSNG
   // flush must not depend on idle time before the close). ---
-  const open1 = await callOp(ctx.conn, "browser.open", { profile: profileName });
-  ctx.opResponses.push(open1.raw);
-  expect(open1.ok).toBe(true);
+  const open1 = await okOp(ctx.conn, "browser.open", { profile: profileName });
   expect(open1.result?.profileStatus).toBe("created");
   const session1 = open1.result?.sessionId as string;
   writeGrant(session1, open1.result?.grant);
   await waitForTunnelReady(session1, 90_000);
 
-  const nav1 = await callOp(ctx.conn, "browser.navigate", {
+  await okOp(ctx.conn, "browser.navigate", {
     sessionId: session1,
     url: "https://login.poc.test/profile-probe",
   });
-  ctx.opResponses.push(nav1.raw);
-  expect(nav1.ok).toBe(true);
 
   // Wait (bounded) only for the page's OWN writes to complete — the probe
   // page renders "probe-writes: done" once the IndexedDB transaction has
@@ -2744,7 +2429,7 @@ test("profile: cookie, localStorage and IndexedDB survive a zero-wait close/reop
   await waitFor(
     async () => {
       const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: session1 });
-      return String(snap.result?.snapshot ?? "").includes("probe-writes: done");
+      return snapshotText(snap).includes("probe-writes: done");
     },
     30_000,
     "probe page writes",
@@ -2752,64 +2437,52 @@ test("profile: cookie, localStorage and IndexedDB survive a zero-wait close/reop
 
   // Sanity: on the first visit every store reads ABSENT (the page renders
   // the pre-write read; nothing has been restored yet).
-  const snap1 = await callOp(ctx.conn, "browser.snapshot", { sessionId: session1 });
-  ctx.opResponses.push(snap1.raw);
-  const text1 = String(snap1.result?.snapshot ?? "");
+  const snap1 = await op(ctx.conn, "browser.snapshot", { sessionId: session1 });
+  const text1 = snapshotText(snap1);
   expect(text1).toContain("cookie-probe: absent");
   expect(text1).toContain("ls-probe: absent");
   expect(text1).toContain("idb-probe: absent");
 
   // Zero-wait close: no sleep between the writes and the close.
-  const close1 = await callOp(ctx.conn, "browser.close", { sessionId: session1 });
-  ctx.opResponses.push(close1.raw);
-  expect(close1.ok).toBe(true);
+  const close1 = await okOp(ctx.conn, "browser.close", { sessionId: session1 });
   expect(close1.result?.profileSaved).toBe(true);
   removeGrant(session1);
   await waitForTunnelDown(session1, 60_000);
 
   // --- Session two: reopen the same profile — all three stores must
   // restore from the saved profile, not from a fresh write. ---
-  const open2 = await callOp(ctx.conn, "browser.open", { profile: profileName });
-  ctx.opResponses.push(open2.raw);
-  expect(open2.ok).toBe(true);
+  const open2 = await okOp(ctx.conn, "browser.open", { profile: profileName });
   expect(open2.result?.profileStatus).toBe("restored");
   const session2 = open2.result?.sessionId as string;
   writeGrant(session2, open2.result?.grant);
   await waitForTunnelReady(session2, 90_000);
 
-  const nav2 = await callOp(ctx.conn, "browser.navigate", {
+  await okOp(ctx.conn, "browser.navigate", {
     sessionId: session2,
     url: "https://login.poc.test/profile-probe",
   });
-  ctx.opResponses.push(nav2.raw);
-  expect(nav2.ok).toBe(true);
   // The read-back renders asynchronously (IndexedDB); wait for the page's
   // write cycle to finish before asserting the rendered state.
   await waitFor(
     async () => {
       const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: session2 });
-      return String(snap.result?.snapshot ?? "").includes("probe-writes: done");
+      return snapshotText(snap).includes("probe-writes: done");
     },
     30_000,
     "probe page read-back",
   );
-  const snap2 = await callOp(ctx.conn, "browser.snapshot", { sessionId: session2 });
-  ctx.opResponses.push(snap2.raw);
-  const text2 = String(snap2.result?.snapshot ?? "");
+  const snap2 = await op(ctx.conn, "browser.snapshot", { sessionId: session2 });
+  const text2 = snapshotText(snap2);
   expect(text2).toContain("cookie-probe: present");
   expect(text2).toContain("ls-probe: present");
   expect(text2).toContain("idb-probe: present");
 
-  const close2 = await callOp(ctx.conn, "browser.close", { sessionId: session2 });
-  ctx.opResponses.push(close2.raw);
-  expect(close2.ok).toBe(true);
+  await okOp(ctx.conn, "browser.close", { sessionId: session2 });
   removeGrant(session2);
   await waitForTunnelDown(session2, 60_000);
 
   // Leave no profile behind for the next run.
-  const del = await callOp(ctx.conn, "browser.profile.delete", { profile: profileName });
-  ctx.opResponses.push(del.raw);
-  expect(del.ok).toBe(true);
+  await okOp(ctx.conn, "browser.profile.delete", { profile: profileName });
 });
 
 // ---------------------------------------------------------------------------
@@ -2823,28 +2496,19 @@ test("0.9.2: snapshot modes compact/interactive stay actionable, smaller and red
   const sid = sessionId;
 
   try {
-    const nav = await callOp(ctx.conn, "browser.navigate", {
-      sessionId: sid,
-      url: TARGET_URL,
-    });
-    ctx.opResponses.push(nav.raw);
-    expect(nav.ok).toBe(true);
+    await okOp(ctx.conn, "browser.navigate", { sessionId: sid, url: TARGET_URL });
 
     // Full snapshot (the backward-compatible default).
-    const full = await callOp(ctx.conn, "browser.snapshot", { sessionId: sid });
-    ctx.opResponses.push(full.raw);
-    expect(full.ok).toBe(true);
-    const fullText = String(full.result?.snapshot ?? "");
+    const full = await okOp(ctx.conn, "browser.snapshot", { sessionId: sid });
+    const fullText = snapshotText(full);
     expect(/\[ref=(?:f\d+)?e\d+\]/.test(fullText)).toBe(true);
 
     // Interactive mode: only actionable controls plus minimal context.
-    const interactive = await callOp(ctx.conn, "browser.snapshot", {
+    const interactive = await okOp(ctx.conn, "browser.snapshot", {
       sessionId: sid,
       mode: "interactive",
     });
-    ctx.opResponses.push(interactive.raw);
-    expect(interactive.ok).toBe(true);
-    const interactiveText = String(interactive.result?.snapshot ?? "");
+    const interactiveText = snapshotText(interactive);
     expect(interactiveText.length).toBeLessThan(fullText.length);
     // Static heading text is dropped in interactive mode.
     expect(interactiveText).not.toContain("POC login");
@@ -2864,79 +2528,56 @@ test("0.9.2: snapshot modes compact/interactive stay actionable, smaller and red
     // page and invalidates the refs captured here (stale-ref fast-refusal).
     const userRef = /textbox[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(interactiveText)?.[1];
     expect(userRef).toBeDefined();
-    const fillAct = await callOp(ctx.conn, "browser.act", {
+    await okOp(ctx.conn, "browser.act", {
       sessionId: sid,
       action: "fill",
       ref: userRef,
       text: "alice",
     });
-    ctx.opResponses.push(fillAct.raw);
-    expect(fillAct.ok, fillAct.raw).toBe(true);
 
     // Compact mode keeps the static content but still carries the refs.
-    const compact = await callOp(ctx.conn, "browser.snapshot", {
-      sessionId: sid,
-      mode: "compact",
-    });
-    ctx.opResponses.push(compact.raw);
-    expect(compact.ok).toBe(true);
-    const compactText = String(compact.result?.snapshot ?? "");
+    const compact = await okOp(ctx.conn, "browser.snapshot", { sessionId: sid, mode: "compact" });
+    const compactText = snapshotText(compact);
     expect(compactText).toContain("POC login");
     expect(/\[ref=(?:f\d+)?e\d+\]/.test(compactText)).toBe(true);
 
     // maxDepth is accepted and answered.
-    const depth = await callOp(ctx.conn, "browser.snapshot", {
-      sessionId: sid,
-      mode: "full",
-      maxDepth: 2,
-    });
-    ctx.opResponses.push(depth.raw);
-    expect(depth.ok).toBe(true);
+    await okOp(ctx.conn, "browser.snapshot", { sessionId: sid, mode: "full", maxDepth: 2 });
 
     // An invalid mode is rejected at the Hub DTO (bad_request).
-    const bad = await callOp(ctx.conn, "browser.snapshot", {
+    await errCodeOp(ctx.conn, "browser.snapshot", "bad_request", {
       sessionId: sid,
       mode: "minimal",
     });
-    ctx.opResponses.push(bad.raw);
-    expect(bad.ok).toBe(false);
-    expect(bad.code).toBe("bad_request");
 
     // 0.9.7: the snapshotMode companion rule relaxed — a mode with
     // includeSnapshot omitted implies the snapshot (normalized to true at
     // every surface), so this navigate now SUCCEEDS and returns a snapshot.
-    const modeOnlyNav = await callOp(ctx.conn, "browser.navigate", {
+    const modeOnlyNav = await okOp(ctx.conn, "browser.navigate", {
       sessionId: sid,
       url: TARGET_URL,
       snapshotMode: "compact",
     });
-    ctx.opResponses.push(modeOnlyNav.raw);
-    expect(modeOnlyNav.ok).toBe(true);
-    expect(String(modeOnlyNav.result?.snapshot ?? "").length).toBeGreaterThan(0);
+    expect(snapshotText(modeOnlyNav).length).toBeGreaterThan(0);
 
     // An explicit includeSnapshot: false together with snapshotMode stays
     // contradictory and is rejected at the Hub DTO (bad_request).
-    const badNav = await callOp(ctx.conn, "browser.navigate", {
+    await errCodeOp(ctx.conn, "browser.navigate", "bad_request", {
       sessionId: sid,
       url: TARGET_URL,
       includeSnapshot: false,
       snapshotMode: "compact",
     });
-    ctx.opResponses.push(badNav.raw);
-    expect(badNav.ok).toBe(false);
-    expect(badNav.code).toBe("bad_request");
 
     // navigate includeSnapshot + snapshotMode interactive returns the
     // compacted post-navigation snapshot in the result.
-    const navIncluded = await callOp(ctx.conn, "browser.navigate", {
+    const navIncluded = await okOp(ctx.conn, "browser.navigate", {
       sessionId: sid,
       url: TARGET_URL,
       includeSnapshot: true,
       snapshotMode: "interactive",
     });
-    ctx.opResponses.push(navIncluded.raw);
-    expect(navIncluded.ok).toBe(true);
-    const includedText = String(navIncluded.result?.snapshot ?? "");
+    const includedText = snapshotText(navIncluded);
     expect(includedText.length).toBeGreaterThan(0);
     expect(includedText).not.toContain("POC login");
     expect(/\[ref=(?:f\d+)?e\d+\]/.test(includedText)).toBe(true);
@@ -2944,25 +2585,17 @@ test("0.9.2: snapshot modes compact/interactive stay actionable, smaller and red
 
     // Redaction invariant in interactive mode: after fill_secret the
     // password never appears (values are redacted before compaction).
-    const fill = await callOp(ctx.conn, "browser.fill_secret", {
-      sessionId: sid,
-      secretKey: "poc-login",
-    });
-    ctx.opResponses.push(fill.raw);
-    expect(fill.ok).toBe(true);
+    await okOp(ctx.conn, "browser.fill_secret", { sessionId: sid, secretKey: "poc-login" });
 
-    const afterFill = await callOp(ctx.conn, "browser.snapshot", {
+    const afterFill = await okOp(ctx.conn, "browser.snapshot", {
       sessionId: sid,
       mode: "interactive",
     });
-    ctx.opResponses.push(afterFill.raw);
-    expect(afterFill.ok).toBe(true);
-    const afterFillText = String(afterFill.result?.snapshot ?? "");
+    const afterFillText = snapshotText(afterFill);
     expect(afterFillText).not.toContain(TARGET_PASSWORD);
     expect(afterFillText).toContain("[REDACTED]");
   } finally {
-    const close = await callOp(ctx.conn, "browser.close", { sessionId: sid });
-    ctx.opResponses.push(close.raw);
+    await op(ctx.conn, "browser.close", { sessionId: sid });
     removeGrant(sid);
     await waitForTunnelDown(sid, 60_000);
   }
@@ -2977,21 +2610,15 @@ test("F05a: a long browser.open succeeds under its matrix deadline", async () =>
   // browser.open; the Hub clamps it to its enforced 170 s cap) instead of
   // the old fixed 60 s — a cold Camoucat launch is never cut off by a
   // deadline shorter than the Hub's own open wait.
-  const open = await callOp(ctx.conn, "browser.open", {});
-  ctx.opResponses.push(open.raw);
-  expect(open.ok).toBe(true);
+  const open = await okOp(ctx.conn, "browser.open", {});
   const sessionId = open.result?.sessionId as string;
   expect(typeof sessionId).toBe("string");
 
-  const close = await callOp(ctx.conn, "browser.close", { sessionId });
-  ctx.opResponses.push(close.raw);
-  expect(close.ok).toBe(true);
+  await okOp(ctx.conn, "browser.close", { sessionId });
 });
 
 test("F05b: an explicit short-deadline op answers one structured op_timeout without hanging", async () => {
-  const open = await callOp(ctx.conn, "browser.open", {});
-  ctx.opResponses.push(open.raw);
-  expect(open.ok).toBe(true);
+  const open = await okOp(ctx.conn, "browser.open", {});
   const sessionId = open.result?.sessionId as string;
   try {
     // A navigator round-trip (TLS + Playwright capture) cannot complete
@@ -3001,51 +2628,44 @@ test("F05b: an explicit short-deadline op answers one structured op_timeout with
     // op_timeout error; the wait derives from the deadline (+ a small
     // transport allowance), so the call cannot hang.
     const startedAt = Date.now();
-    const slow = await callOp(ctx.conn, "browser.screenshot", { sessionId }, { deadlineMs: 10 });
-    ctx.opResponses.push(slow.raw);
-    expect(slow.ok).toBe(false);
-    expect(slow.code).toBe("op_timeout");
+    await errCodeOp(
+      ctx.conn,
+      "browser.screenshot",
+      "op_timeout",
+      { sessionId },
+      { deadlineMs: 10 },
+    );
     expect(Date.now() - startedAt).toBeLessThan(20_000);
 
     // The aborted in-flight capture did not poison the session: a follow-up
     // read-only op on the same session still succeeds. (The no-double-response
     // guarantee itself is unit-tested in server tunnel-ports.test.ts.)
-    const late = await callOp(ctx.conn, "browser.snapshot", { sessionId });
-    ctx.opResponses.push(late.raw);
-    expect(late.ok).toBe(true);
+    await okOp(ctx.conn, "browser.snapshot", { sessionId });
   } finally {
-    const close = await callOp(ctx.conn, "browser.close", { sessionId });
-    ctx.opResponses.push(close.raw);
+    await op(ctx.conn, "browser.close", { sessionId });
   }
 });
 
 test("F05c: a safe read-only op retried with the same idempotencyKey after a short-deadline timeout succeeds", async () => {
-  const open = await callOp(ctx.conn, "browser.open", {});
-  ctx.opResponses.push(open.raw);
-  expect(open.ok).toBe(true);
+  const open = await okOp(ctx.conn, "browser.open", {});
   const sessionId = open.result?.sessionId as string;
   try {
     const idempotencyKey = "f05-retry-1";
     // First attempt: short deadline → structured op_timeout (browser.snapshot
     // is read-only and retryable per the matrix).
-    const first = await callOp(
+    await errCodeOp(
       ctx.conn,
       "browser.snapshot",
+      "op_timeout",
       { sessionId },
       { deadlineMs: 10, idempotencyKey },
     );
-    ctx.opResponses.push(first.raw);
-    expect(first.ok).toBe(false);
-    expect(first.code).toBe("op_timeout");
 
     // Explicit retry with the SAME idempotencyKey and the matrix default
     // deadline: the read-only op is safe to re-run and succeeds.
-    const retry = await callOp(ctx.conn, "browser.snapshot", { sessionId }, { idempotencyKey });
-    ctx.opResponses.push(retry.raw);
-    expect(retry.ok).toBe(true);
+    const retry = await okOp(ctx.conn, "browser.snapshot", { sessionId }, { idempotencyKey });
     expect(typeof retry.result?.snapshot).toBe("string");
   } finally {
-    const close = await callOp(ctx.conn, "browser.close", { sessionId });
-    ctx.opResponses.push(close.raw);
+    await op(ctx.conn, "browser.close", { sessionId });
   }
 });

@@ -16,7 +16,7 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { MESSAGE_TYPE } from "@muzzle/wire";
-import { loadConfig, type ServerConfig } from "../src/core/config";
+import { loadConfig } from "../src/core/config";
 import { openDatabase } from "../src/core/db";
 import {
   BROWSER_ERROR_MESSAGES,
@@ -26,61 +26,29 @@ import { NavigatorClient } from "../src/features/browser/navigator-client";
 import { BrowserService, BrowserServiceError } from "../src/features/browser/service";
 import { type FakeNavigator, startFakeNavigator } from "./browser-helpers";
 import {
-  type MockExclaveCredentials,
-  makeTestServer,
-  openExclave,
-  opResponse,
-  sendOp,
-  type TcpConnection,
-  type TestContext,
-} from "./helpers";
+  createBrowserStackHarness,
+  type OpReply,
+  TEST_INGRESS_HOST,
+  TEST_INGRESS_PORT,
+  TEST_INGRESS_SPKI_PINS,
+} from "./browser-stack";
 
 const NAVIGATOR_TOKEN = "test-navigator-token-profiles";
-const INGRESS_HOST = "navigator.test";
-const INGRESS_PORT = 9444;
-const INGRESS_SPKI_PINS = ["sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cyE="];
 
 // ---------------------------------------------------------------------------
 // Full-stack ops tests
 // ---------------------------------------------------------------------------
 
-interface BrowserStack {
-  ctx: TestContext;
-  navigator: FakeNavigator;
-  creds: MockExclaveCredentials;
-  conn: TcpConnection;
-  cleanup: () => Promise<void>;
-}
-
-const stacks: BrowserStack[] = [];
-
-afterEach(async () => {
-  while (stacks.length > 0) {
-    const stack = stacks.pop();
-    await stack?.cleanup();
-  }
+const { callOp, setupBrowserStack } = createBrowserStackHarness({
+  navigatorToken: NAVIGATOR_TOKEN,
+  configDefaults: {
+    // The profile tests hold several concurrent sessions per exclave; the
+    // product default (1) would rate-limit them before the profile lock is
+    // ever reached.
+    browserMaxSessions: 20,
+    browserMaxSessionsPerExclave: 10,
+  },
 });
-
-let opIdCounter = 1;
-
-interface OpReply {
-  type: number;
-  opId: number | null;
-  result: Record<string, unknown>;
-  code?: string;
-  message?: string;
-}
-
-async function callOp(
-  conn: TcpConnection,
-  method: string,
-  params: Record<string, unknown> = {},
-): Promise<OpReply> {
-  const opId = opIdCounter++;
-  sendOp(conn, opId, method, params);
-  const frame = (await opResponse(conn, opId, 8000)) as Record<string, unknown>;
-  return { result: {}, ...frame } as unknown as OpReply;
-}
 
 /**
  * Polls until cond() holds or the deadline passes. The navigator-side
@@ -92,44 +60,6 @@ async function waitFor(cond: () => boolean, timeoutMs = 5000): Promise<void> {
   while (!cond() && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 25));
   }
-}
-
-async function setupBrowserStack(overrides: Partial<ServerConfig> = {}): Promise<BrowserStack> {
-  const navigator = await startFakeNavigator(NAVIGATOR_TOKEN);
-  const ctx = await makeTestServer({
-    navigatorUrl: navigator.url,
-    navigatorToken: NAVIGATOR_TOKEN,
-    browserAllowInsecureNavigator: true,
-    browserEgressIngressHost: INGRESS_HOST,
-    browserEgressIngressPort: INGRESS_PORT,
-    browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
-    browserSessionIdleMs: 600_000,
-    browserHealthMs: 60_000,
-    // The profile tests hold several concurrent sessions per exclave; the
-    // product default (1) would rate-limit them before the profile lock is
-    // ever reached.
-    browserMaxSessions: 20,
-    browserMaxSessionsPerExclave: 10,
-    ...overrides,
-  });
-  await ctx.login();
-  const built = await ctx.buildMockExclave();
-  const creds = built.credentials;
-  const { connection } = await openExclave(ctx, creds);
-  const stack: BrowserStack = {
-    ctx,
-    navigator,
-    creds,
-    conn: connection,
-    cleanup: async () => {
-      connection.close();
-      await connection.closed.catch(() => {});
-      await ctx.cleanup();
-      await navigator.stop();
-    },
-  };
-  stacks.push(stack);
-  return stack;
 }
 
 describe("browser.open profile param (Phase 1 persistent profiles)", () => {
@@ -410,9 +340,9 @@ async function setupService(overrides: Record<string, unknown> = {}): Promise<Se
       navigatorUrl: navigator.url,
       navigatorToken: NAVIGATOR_TOKEN,
       browserAllowInsecureNavigator: true,
-      browserEgressIngressHost: INGRESS_HOST,
-      browserEgressIngressPort: INGRESS_PORT,
-      browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
+      browserEgressIngressHost: TEST_INGRESS_HOST,
+      browserEgressIngressPort: TEST_INGRESS_PORT,
+      browserEgressIngressSpkiPins: TEST_INGRESS_SPKI_PINS,
       browserGrantTtlMs: 60_000,
       browserSessionIdleMs: 60_000,
       browserHealthMs: 60_000,
@@ -490,8 +420,8 @@ describe("BrowserService profile registry (Phase 1)", () => {
         navigatorUrl: navigator.url,
         navigatorToken: NAVIGATOR_TOKEN,
         browserAllowInsecureNavigator: true,
-        browserEgressIngressHost: INGRESS_HOST,
-        browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
+        browserEgressIngressHost: TEST_INGRESS_HOST,
+        browserEgressIngressSpkiPins: TEST_INGRESS_SPKI_PINS,
       },
       {},
     );

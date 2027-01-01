@@ -6,43 +6,38 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import type { ServerConfig } from "../src/core/config";
-import { openDatabase } from "../src/core/db";
 import { ADMIN_RESYNC_MIN_INTERVAL_MS } from "../src/features/hub/admin-requests";
-import type { AdminChannel, ExclaveConnection } from "../src/features/hub/ports";
-import { Hub } from "../src/features/hub/service";
+import type { ExclaveConnection } from "../src/features/hub/ports";
+import type { Hub } from "../src/features/hub/service";
+import { createHubCore, FakeAdminChannel, type HubCore } from "./hub-test-support";
 
-class FakeAdminChannel implements AdminChannel {
-  frames: Record<string, unknown>[] = [];
-  closed: { code: number; reason: string } | null = null;
-  sendOk = true;
+/**
+ * The suite drives the domain with a minimal hand-rolled config (no
+ * loadConfig); the shared core builds the in-memory db and the Hub around it.
+ */
+const HUB_CONFIG = {
+  heartbeatIntervalMs: 30_000,
+  sessionTimeoutMs: 90_000,
+  sessionStaleMs: 60_000,
+} as unknown as ServerConfig;
 
-  send(payload: unknown): boolean {
-    if (!this.sendOk) return false;
-    this.frames.push(payload as Record<string, unknown>);
-    return true;
-  }
+let activeCore: HubCore | undefined;
 
-  close(code: number, reason: string): void {
-    this.closed = { code, reason };
-  }
-
-  ping(): void {}
-
-  types(): string[] {
-    return this.frames.map((frame) => String(frame.type));
-  }
-}
+afterEach(() => {
+  // The per-test finally blocks still shut their hub down; the shared core's
+  // idempotent cleanup additionally closes the db those blocks never closed.
+  activeCore?.cleanup();
+  activeCore = undefined;
+});
 
 function makeHubWithDb(): { hub: Hub; db: Database } {
-  const config = {
-    heartbeatIntervalMs: 30_000,
-    sessionTimeoutMs: 90_000,
-    sessionStaleMs: 60_000,
-  } as unknown as ServerConfig;
-  const db = openDatabase(":memory:");
-  return { hub: new Hub(db, config), db };
+  const core = createHubCore({ config: HUB_CONFIG, auth: false });
+  activeCore = core;
+  const hub = core.hub;
+  if (hub === undefined) throw new Error("makeHubWithDb requires the core's Hub");
+  return { hub, db: core.db };
 }
 
 function makeHub(): Hub {
