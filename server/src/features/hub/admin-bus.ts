@@ -132,13 +132,10 @@ export class AdminBus {
     }
 
     if (!parsed.ok) {
-      this.respond(channel, {
-        type: "admin.error",
-        for: parsed.for,
-        code: parsed.code,
-        message: parsed.message,
-        ...(parsed.reqId === undefined ? {} : { reqId: parsed.reqId }),
-      });
+      // The parsed error already carries the optional reqId echo; only the
+      // `ok` discriminant stays off the wire.
+      const { ok: _ok, ...error } = parsed;
+      this.respond(channel, { type: "admin.error", ...error });
       return;
     }
 
@@ -146,12 +143,15 @@ export class AdminBus {
       case "resync": {
         const now = Date.now();
         if (now - state.lastResyncAt < ADMIN_RESYNC_MIN_INTERVAL_MS) {
+          // Echo the request's optional reqId; the `kind` discriminant stays
+          // off the wire.
+          const { kind: _kind, ...echo } = parsed.request;
           this.respond(channel, {
             type: "admin.error",
             for: "resync",
             code: "rate_limited",
             message: "Too many resync requests. Slow down.",
-            ...(parsed.request.reqId === undefined ? {} : { reqId: parsed.request.reqId }),
+            ...echo,
           });
           return;
         }

@@ -113,13 +113,19 @@ class WatchFilterDto extends Validator {
   status?: OpLogStatus;
 }
 
-type ReadReqId = { ok: true; value?: AdminReqId } | { ok: false; message: string };
+/** The validated optional-reqId fragment of a frame (`{}` when absent). */
+type ReqIdFragment = { reqId?: AdminReqId };
+
+type ReadReqId = { ok: true; value: ReqIdFragment } | { ok: false; message: string };
 
 /** The `reqId` half of a frame: a malformed id must never be echoed back. */
 function readReqId(payload: Record<string, unknown>): ReadReqId {
   const result = ReqIdFrameDto.validate(payload);
   if (!result.ok) return { ok: false, message: result.issues[0]?.message ?? REQ_ID_MESSAGE };
-  return { ok: true, value: result.value.reqId };
+  // The validated value already is the optional-reqId fragment (the key is
+  // absent when the frame carried none), so envelopes spread it directly
+  // instead of rebuilding the presence conditional at each site.
+  return { ok: true, value: result.value };
 }
 
 /**
@@ -132,10 +138,7 @@ export function parseAdminRequest(payload: Record<string, unknown>): ParsedAdmin
   if (type === "resync") {
     const reqId = readReqId(payload);
     if (!reqId.ok) return badRequest("resync", reqId.message);
-    return {
-      ok: true,
-      request: { kind: "resync", ...(reqId.value === undefined ? {} : { reqId: reqId.value }) },
-    };
+    return { ok: true, request: { kind: "resync", ...reqId.value } };
   }
 
   if (type === "logs.watch") {
@@ -149,11 +152,7 @@ export function parseAdminRequest(payload: Record<string, unknown>): ParsedAdmin
 
     return {
       ok: true,
-      request: {
-        kind: "logs.watch",
-        filter: filter.value,
-        ...(reqId.value === undefined ? {} : { reqId: reqId.value }),
-      },
+      request: { kind: "logs.watch", filter: filter.value, ...reqId.value },
     };
   }
 
@@ -164,12 +163,12 @@ export function parseAdminRequest(payload: Record<string, unknown>): ParsedAdmin
   return null;
 }
 
-function badRequest(forType: string, message: string, reqId?: AdminReqId): AdminRequestError {
+function badRequest(forType: string, message: string, reqId?: ReqIdFragment): AdminRequestError {
   return {
     ok: false,
     for: forType,
     code: "bad_request",
     message,
-    ...(reqId === undefined ? {} : { reqId }),
+    ...reqId,
   };
 }
