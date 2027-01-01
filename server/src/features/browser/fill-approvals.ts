@@ -77,13 +77,15 @@ function parseBrowserFillDetails(operation: OperationRow): BrowserFillDetails | 
   if (typeof expectedHost !== "string" || expectedHost === "") return null;
   if (ref !== undefined && typeof ref !== "string") return null;
   if (field !== undefined && field !== "username" && field !== "password") return null;
+  // The guards above already narrowed ref/field, so the optionals ride
+  // through on presence alone — no second type re-check here.
   return {
     secretId,
     secretKey,
     sessionId,
     expectedHost,
-    ...(typeof ref === "string" ? { ref } : {}),
-    ...(field === "username" || field === "password" ? { field } : {}),
+    ...(ref !== undefined ? { ref } : {}),
+    ...(field !== undefined ? { field } : {}),
   };
 }
 

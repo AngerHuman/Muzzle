@@ -124,6 +124,7 @@ import {
   type InFlightOpen,
   type InlineScreenshotOmittedReason,
   type InlineScreenshotPayload,
+  type InlineScreenshotResultFields,
   inlineScreenshotBackstopMarginMs,
   inlineScreenshotTimeoutMs,
   isFrameAttached,
@@ -1769,36 +1770,14 @@ export class SessionService {
         ...(out.httpStatus !== undefined ? { httpStatus: out.httpStatus } : {}),
         ...(out.download !== undefined ? { download: out.download } : {}),
       };
-      if (options.includeSnapshot === true) {
-        const included = await captureIncludedSnapshot(session, sessionId, result, {
-          mode: options.snapshotMode,
-          deadlineMs: hooks.captureDeadlineMs,
-        });
-        if (included.snapshot !== undefined) {
-          result.snapshot = included.snapshot;
-          // 0.9.21: the effective mode (a requested "diff" may have fallen
-          // back to "compact") rides along for the Hub's ops_log telemetry.
-          if (included.modeEffective !== undefined) {
-            result.snapshotModeEffective = included.modeEffective;
-          }
-        } else {
-          result.snapshotOmitted = included.omitted;
-        }
-      }
-      // 0.9.3: opt-in inline screenshot (explicit includeScreenshot, or the
-      // session's autoScreenshot "on_change" mode) — captured AFTER the
-      // included snapshot so the snapshot is budgeted first; a capture
-      // problem never fails the navigation.
-      applyInlineScreenshot(
-        result,
-        await captureInlineScreenshot(
-          session,
-          sessionId,
-          result,
-          options.includeScreenshot === true,
-          hooks.captureDeadlineMs,
-        ),
-      );
+      // Post-op captures: included snapshot first, then the inline
+      // screenshot — the ordering contract lives in attachPostOpCaptures.
+      await attachPostOpCaptures(session, sessionId, result, {
+        includeSnapshot: options.includeSnapshot,
+        snapshotMode: options.snapshotMode,
+        includeScreenshot: options.includeScreenshot,
+        deadlineMs: hooks.captureDeadlineMs,
+      });
       return result;
     }
 
@@ -2333,6 +2312,59 @@ export class SessionService {
         logLine({ event: "screenshot.inline_omitted", sessionId, reason });
         return { omitted: reason };
       }
+    }
+
+    /**
+     * The post-op capture block shared by navigate and act (single + batch):
+     * the opt-in included snapshot is captured and attached FIRST (it is
+     * budgeted first), then the opt-in inline screenshot fits into the
+     * remaining wire budget. A capture problem never fails the host op —
+     * both degrade to structured omission fields on `result`.
+     */
+    async function attachPostOpCaptures(
+      session: Session,
+      sessionId: string,
+      result: InlineScreenshotResultFields & {
+        snapshot?: string;
+        snapshotOmitted?: string;
+        snapshotModeEffective?: BrowserSnapshotMode;
+      },
+      options: {
+        includeSnapshot: boolean | undefined;
+        snapshotMode: BrowserSnapshotMode | undefined;
+        includeScreenshot: boolean | undefined;
+        deadlineMs: number | undefined;
+      },
+    ): Promise<void> {
+      if (options.includeSnapshot === true) {
+        const included = await captureIncludedSnapshot(session, sessionId, result, {
+          mode: options.snapshotMode,
+          deadlineMs: options.deadlineMs,
+        });
+        if (included.snapshot !== undefined) {
+          result.snapshot = included.snapshot;
+          // 0.9.21: the effective mode (a requested "diff" may have fallen
+          // back to "compact") rides along for the Hub's ops_log telemetry.
+          if (included.modeEffective !== undefined) {
+            result.snapshotModeEffective = included.modeEffective;
+          }
+        } else {
+          result.snapshotOmitted = included.omitted;
+        }
+      }
+      // 0.9.3: opt-in inline screenshot AFTER the included snapshot, so the
+      // snapshot is budgeted first (autoScreenshot "on_change" lives in
+      // captureInlineScreenshot itself).
+      applyInlineScreenshot(
+        result,
+        await captureInlineScreenshot(
+          session,
+          sessionId,
+          result,
+          options.includeScreenshot === true,
+          options.deadlineMs,
+        ),
+      );
     }
 
     /**
@@ -3515,33 +3547,12 @@ export class SessionService {
             urlChanged: urlAfter !== urlBefore,
             ...(download !== undefined ? { download } : {}),
           };
-          if (input.includeSnapshot === true) {
-            const included = await captureIncludedSnapshot(session, sessionId, result, {
-              mode: input.snapshotMode,
-              deadlineMs: captureDeadlineMs,
-            });
-            if (included.snapshot !== undefined) {
-              result.snapshot = included.snapshot;
-              // 0.9.21: the effective mode rides along for ops_log telemetry.
-              if (included.modeEffective !== undefined) {
-                result.snapshotModeEffective = included.modeEffective;
-              }
-            } else {
-              result.snapshotOmitted = included.omitted;
-            }
-          }
-          // 0.9.3: opt-in inline screenshot after the included snapshot (same
-          // placement and never-fails-host-op contract as navigate).
-          applyInlineScreenshot(
-            result,
-            await captureInlineScreenshot(
-              session,
-              sessionId,
-              result,
-              input.includeScreenshot === true,
-              captureDeadlineMs,
-            ),
-          );
+          await attachPostOpCaptures(session, sessionId, result, {
+            includeSnapshot: input.includeSnapshot,
+            snapshotMode: input.snapshotMode,
+            includeScreenshot: input.includeScreenshot,
+            deadlineMs: captureDeadlineMs,
+          });
           return result;
         }
         // ---- batch mode (SpeedUp Phase 2): fail-fast, per-action statuses ----
@@ -3650,33 +3661,12 @@ export class SessionService {
           ...(stoppedReason !== undefined ? { stoppedReason } : {}),
           ...(download !== undefined ? { download } : {}),
         };
-        if (input.includeSnapshot === true) {
-          const included = await captureIncludedSnapshot(session, sessionId, result, {
-            mode: input.snapshotMode,
-            deadlineMs: captureDeadlineMs,
-          });
-          if (included.snapshot !== undefined) {
-            result.snapshot = included.snapshot;
-            // 0.9.21: the effective mode rides along for ops_log telemetry.
-            if (included.modeEffective !== undefined) {
-              result.snapshotModeEffective = included.modeEffective;
-            }
-          } else {
-            result.snapshotOmitted = included.omitted;
-          }
-        }
-        // 0.9.3: opt-in inline screenshot after the included snapshot (batch
-        // mode captures ONCE after the final action / early-stop).
-        applyInlineScreenshot(
-          result,
-          await captureInlineScreenshot(
-            session,
-            sessionId,
-            result,
-            input.includeScreenshot === true,
-            captureDeadlineMs,
-          ),
-        );
+        await attachPostOpCaptures(session, sessionId, result, {
+          includeSnapshot: input.includeSnapshot,
+          snapshotMode: input.snapshotMode,
+          includeScreenshot: input.includeScreenshot,
+          deadlineMs: captureDeadlineMs,
+        });
         return result;
       });
     }
