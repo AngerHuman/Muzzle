@@ -407,15 +407,13 @@ export function validateSecretCreate(body: Record<string, unknown>): ValidatedSe
     data = validateSecretData(dto.type, { value });
   }
 
+  // `data` is derived above and `note` normalizes to ""; the raw `data`/
+  // `value` envelope keys are re-validated from the body, never passed through.
+  const { data: _data, value: _value, note, ...passThrough } = dto;
   return {
-    key: dto.key,
-    type: dto.type,
+    ...passThrough,
     data,
-    modes: dto.modes,
-    allowedDomains: dto.allowedDomains,
-    allowedBins: dto.allowedBins,
-    note: dto.note ?? "",
-    requireApproval: dto.requireApproval,
+    note: note ?? "",
   };
 }
 
@@ -433,7 +431,12 @@ export function validateSecretPatch(
     invalid(VALUE_OR_DATA_MESSAGE);
   }
   const dto = parseDtoPartial(SecretCreateEnvelopeDto, body);
-  const patch: ValidatedSecretPatch = {};
+  // key/type carry extra rules below, note normalizes (null clears to ""),
+  // and the raw data/value envelope keys are re-validated from the body —
+  // none of them pass through raw. The rest ride through with their presence
+  // semantics (absent keys stay absent).
+  const { key: _key, type: _type, note, data: _data, value: _value, ...passThrough } = dto;
+  const patch: ValidatedSecretPatch = { ...passThrough };
 
   if (dto.key !== undefined) {
     if (!options.external && dto.key.startsWith("ext_")) {
@@ -450,11 +453,7 @@ export function validateSecretPatch(
     }
     patch.value = validateSecretValue(body.value);
   }
-  if (dto.modes !== undefined) patch.modes = dto.modes;
-  if (dto.allowedDomains !== undefined) patch.allowedDomains = dto.allowedDomains;
-  if (dto.allowedBins !== undefined) patch.allowedBins = dto.allowedBins;
-  if (dto.note !== undefined) patch.note = dto.note ?? "";
-  if (dto.requireApproval !== undefined) patch.requireApproval = dto.requireApproval;
+  if (note !== undefined) patch.note = note ?? "";
 
   if (dto.type !== undefined) {
     patch.type = dto.type;
