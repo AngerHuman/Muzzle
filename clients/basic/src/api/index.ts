@@ -40,6 +40,19 @@ export type { LoginUri, SecretSummary, SecretSummaryList } from "@muzzle/protoco
 /** The approval-gated branch of a secrets answer (0.10.0 PR 2). */
 export type WaitingHumanResult = Extract<SecretsGetResult, { status: "waiting_human" }>;
 
+/**
+ * The tool-facing `waiting_human` answer: exactly the four metadata fields,
+ * never a value or extra wire fields (`isWaitingHumanResult` does not strip).
+ */
+export function waitingHumanAnswer(source: Omit<WaitingHumanResult, "status">): WaitingHumanResult {
+  return {
+    status: "waiting_human",
+    operationId: source.operationId,
+    expiresAt: source.expiresAt,
+    summary: source.summary,
+  };
+}
+
 /** Re-exported so the tools branch on the waiting_human answer from one import site. */
 export { FIELD_MAX_LENGTH, FIELD_RE, isWaitingHumanResult };
 

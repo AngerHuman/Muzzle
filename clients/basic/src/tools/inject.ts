@@ -10,7 +10,7 @@ import {
   STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
-import { type Api, isWaitingHumanResult } from "../api";
+import { type Api, isWaitingHumanResult, waitingHumanAnswer } from "../api";
 import { Tool } from ".";
 import {
   claimOperationOnce,
@@ -264,12 +264,7 @@ export class InjectSecretTool extends Tool {
       if (waited.outcome === "still_waiting") {
         // The map entry stays: a later wait_for_operation claims through the
         // registered continuation above.
-        return {
-          status: "waiting_human",
-          operationId: result.operationId,
-          expiresAt: result.expiresAt,
-          summary: result.summary,
-        };
+        return waitingHumanAnswer(result);
       }
       if (waited.outcome === "consumed" || waited.outcome === "terminal") {
         // The operation will never be claimed by this client: drop the context.

@@ -54,7 +54,7 @@ import {
   STRICT_VALIDATE_OPTIONS,
   Validator,
 } from "@muzzle/validator";
-import { type Api, ApiOpError, ApiTransportError } from "../api";
+import { type Api, ApiOpError, ApiTransportError, waitingHumanAnswer } from "../api";
 import type { ExecdClient } from "../execd/client";
 import { Tool } from ".";
 import {
@@ -551,12 +551,7 @@ export class SudoExecTool extends Tool {
         signal,
       });
       if (waited.outcome === "still_waiting") {
-        return {
-          status: "waiting_human",
-          operationId: result.operationId,
-          expiresAt: result.expiresAt,
-          summary: result.summary,
-        };
+        return waitingHumanAnswer(result);
       }
       if (waited.outcome === "consumed") return operationConsumedResult(waited.snapshot);
       if (waited.outcome === "terminal") return operationTerminalResult(waited.snapshot);
