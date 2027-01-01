@@ -140,6 +140,23 @@ export function toSourceRecord(row: SourceRow): SourceRecord {
 }
 
 /**
+ * The directory entry one source row projects to: identity, health and the
+ * default modes the import path applies to new rows. `listEnabled` reads only
+ * `enabled = 1` rows, so the same `row.enabled === 1` projection serves both
+ * readers.
+ */
+function directoryEntry(row: SourceRow) {
+  return {
+    id: row.id,
+    name: row.name,
+    enabled: row.enabled === 1,
+    decryptable: row.decryptable === 1,
+    syncedAt: row.last_sync_at,
+    defaultModes: secretModesFromFlags(row.default_plain, row.default_inject, row.default_browser),
+  };
+}
+
+/**
  * The `SourceDirectory` port this feature publishes: a lookup and a health
  * recorder, not a read model. Consumers outside the feature get identity,
  * health and the default modes the import path applies to new rows.
@@ -148,33 +165,10 @@ export function createSourceDirectory(db: Database): SourceDirectory {
   return {
     get(id) {
       const row = getSourceRow(db, id);
-      if (!row) return undefined;
-      return {
-        id: row.id,
-        name: row.name,
-        enabled: row.enabled === 1,
-        decryptable: row.decryptable === 1,
-        syncedAt: row.last_sync_at,
-        defaultModes: secretModesFromFlags(
-          row.default_plain,
-          row.default_inject,
-          row.default_browser,
-        ),
-      };
+      return row ? directoryEntry(row) : undefined;
     },
     listEnabled() {
-      return listEnabledSourceRows(db).map((row) => ({
-        id: row.id,
-        name: row.name,
-        enabled: true,
-        decryptable: row.decryptable === 1,
-        syncedAt: row.last_sync_at,
-        defaultModes: secretModesFromFlags(
-          row.default_plain,
-          row.default_inject,
-          row.default_browser,
-        ),
-      }));
+      return listEnabledSourceRows(db).map(directoryEntry);
     },
     recordHealth(id, health) {
       const row = getSourceRow(db, id);

@@ -147,17 +147,20 @@ export function unknownConfigKeys(schema: ConfigSchema, raw: unknown): string[] 
 /** The schema as the console receives it. */
 export function describeConfig(schema: ConfigSchema): SourceConfigDescriptor {
   return {
-    fields: schema.fields.map((field) => ({
-      name: field.name,
-      type: field.type,
-      required: field.required === true,
-      ...(field.min !== undefined ? { min: field.min } : {}),
-      ...(field.max !== undefined ? { max: field.max } : {}),
-      ...(field.maxLength !== undefined ? { maxLength: field.maxLength } : {}),
-      ...(field.values !== undefined ? { values: field.values } : {}),
-      label: field.label ?? field.name,
-      ...(field.hint !== undefined ? { hint: field.hint } : {}),
-    })),
+    fields: schema.fields.map((field) => {
+      // `credential` is internal — it names the secret key for the preflight
+      // gate and never reaches the console. The declared optionals pass
+      // through in order; `hint` keeps its absent-stays-absent rule.
+      const { credential: _credential, name, type, required, label, hint, ...rest } = field;
+      return {
+        name,
+        type,
+        required: required === true,
+        ...rest,
+        label: label ?? name,
+        ...(hint !== undefined ? { hint } : {}),
+      };
+    }),
     together: schema.together ?? [],
     atLeastOneOf: schema.atLeastOneOf ?? [],
   };
