@@ -4,6 +4,7 @@ import {
   IsBoolean,
   IsIn,
   IsInt,
+  IsNullable,
   IsOptional,
   IsString,
   JsonSchema,
@@ -216,5 +217,57 @@ describe("toJsonSchema emitter (CR16-12)", () => {
     }
 
     expect(GuardedDto.toJsonSchema().required).toBeUndefined();
+  });
+
+  test("an unknown @JsonSchema fields key throws a descriptive error (CR22-04)", () => {
+    class BaseDto extends Validator {
+      @IsString()
+      name: string;
+    }
+
+    @JsonSchema({ fields: { nme: { description: "misspelled" } } })
+    class TypoDto extends BaseDto {}
+
+    expect(() => TypoDto.toJsonSchema()).toThrow(
+      /@JsonSchema fields key "nme" matches no field on TypoDto/,
+    );
+  });
+
+  test("an inherited @JsonSchema fields key stays valid (CR22-04 inheritance preserved)", () => {
+    class BaseDto extends Validator {
+      @IsString()
+      @IsOptional()
+      shared?: string;
+    }
+
+    @JsonSchema({ fields: { shared: { description: "subclass wording" } } })
+    class SubDto extends BaseDto {
+      @IsString()
+      own: string;
+    }
+
+    // Emits without throwing; the inherited-field override still applies.
+    const schema = SubDto.toJsonSchema();
+    expect((schema.properties as Record<string, Record<string, unknown>>).shared).toEqual({
+      type: "string",
+      description: "subclass wording",
+    });
+  });
+
+  test("@IsNullable emits a nullable type union and validation still accepts null (CR22-04)", () => {
+    class NullableDto extends Validator {
+      @IsString()
+      @IsNullable()
+      note: string | null;
+    }
+
+    const schema = NullableDto.toJsonSchema();
+    expect((schema.properties as Record<string, Record<string, unknown>>).note).toEqual({
+      type: ["string", "null"],
+    });
+    // Runtime validation is unchanged by the schema hint.
+    expect(NullableDto.validate({ note: null }).ok).toBe(true);
+    expect(NullableDto.validate({ note: "x" }).ok).toBe(true);
+    expect(NullableDto.validate({ note: 42 }).ok).toBe(false);
   });
 });

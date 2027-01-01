@@ -342,10 +342,15 @@ export function IsOptional(): MuzzleFieldDecorator {
 
 /** `null` ends the field with the value kept (place it BELOW the checks). Extension. */
 export function IsNullable(): MuzzleFieldDecorator {
-  return callback((value, state) => {
-    if (value === null) state.stop = true;
-    return value;
-  });
+  return callback(
+    (value, state) => {
+      if (value === null) state.stop = true;
+      return value;
+    },
+    // CR22-04: record the schema hint so the emitter advertises a nullable
+    // type union instead of silently lying to MCP clients about null.
+    { nullable: true },
+  );
 }
 
 /** Fails on `undefined` and `null` (class-validator's `IsDefined`). */

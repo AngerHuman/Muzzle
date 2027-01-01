@@ -166,7 +166,9 @@ export function emitJsonSchema(
   const meta = collectSchemaMetadata(DtoClass);
   const properties: Record<string, unknown> = {};
   const required: string[] = [];
-  for (const field of collectFields(DtoClass)) {
+  const fields = collectFields(DtoClass);
+  const fieldKeys = new Set(fields.map((field) => String(field.key)));
+  for (const field of fields) {
     const key = String(field.key);
     const hint: FieldSchemaHint = field.schema ?? {};
     const fieldMeta = meta.fields.get(field.key) ?? {};
@@ -189,6 +191,12 @@ export function emitJsonSchema(
             ? { type: hint.items.type }
             : {};
     }
+    // CR22-04: @IsNullable() advertises a nullable type union so the emitted
+    // schema cannot silently lie to MCP clients about null. Applied to the
+    // hint-derived type; @JsonSchema metadata still wins per keyword below.
+    if (hint.nullable === true && prop.type !== undefined) {
+      prop.type = Array.isArray(prop.type) ? [...prop.type, "null"] : [prop.type, "null"];
+    }
     for (const [keyword, value] of Object.entries(fieldMeta)) {
       if (EMITTER_CONSUMED_KEYS.has(keyword)) continue;
       prop[keyword] = value;
@@ -196,6 +204,18 @@ export function emitJsonSchema(
     properties[key] = prop;
     const optional = hint.optional === true || fieldMeta.optional === true;
     if (!optional) required.push(key);
+  }
+  // CR22-04: fail fast on unknown/misspelled @JsonSchema({ fields }) keys. A
+  // key matching no collected field (base classes included) is a typo or a
+  // renamed field; silently ignoring it let the advertised schema drift from
+  // the DTO. Inherited-field overrides stay valid (collectFields is base-first).
+  for (const metaKey of meta.fields.keys()) {
+    if (!fieldKeys.has(String(metaKey))) {
+      const dtoName = (DtoClass as { name?: string }).name ?? "anonymous DTO";
+      throw new Error(
+        `toJsonSchema: @JsonSchema fields key "${String(metaKey)}" matches no field on ${dtoName} (misspelled or renamed field)`,
+      );
+    }
   }
   const schema: Record<string, unknown> = { type: "object", properties };
   if (required.length > 0) schema.required = required;
