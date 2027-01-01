@@ -68,6 +68,7 @@ import {
   snapshotPrepOp,
 } from "./editable-content";
 import { type EgressIngress, OPEN_TIMEOUT_MS } from "./egress-ingress";
+import { createInputGateState } from "./input-gate";
 import { installNativeIntrinsics } from "./native-intrinsics";
 import { type PreparedProfile, type ProfileStore, ProfileStoreError } from "./profile-store";
 import { installClosedShadowRegistry, textContainsInjectedPassword } from "./reveal-scan";
@@ -1554,6 +1555,9 @@ export class SessionService {
             // profile commit re-writes it (repeat closes never erase it).
             effectiveLocale: effectiveLocale ?? null,
             effectiveTimezone: effectiveTimezone ?? null,
+            // HITP Phase 1: the shared low-level input gate state (held
+            // modifiers/mouse buttons) starts empty and dies with the session.
+            inputGate: createInputGateState(),
           };
           sessions.set(input.sessionId, session);
           // Ownership of the staging dir moves into the session record HERE:

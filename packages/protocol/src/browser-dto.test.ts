@@ -41,6 +41,9 @@ import {
   BROWSER_SNAPSHOT_MODE_MESSAGE,
   BROWSER_SNAPSHOT_MODE_REQUIRES_INCLUDE_MESSAGE,
   BROWSER_SNAPSHOT_MODES,
+  BROWSER_TAKEOVER_LIMITS,
+  BROWSER_TAKEOVER_REASON_MAX_LENGTH,
+  BROWSER_TAKEOVER_STATUSES,
   BROWSER_WAIT_UNTIL_MESSAGE,
   BROWSER_WAIT_UNTIL_VALUES,
   BrowserActFieldsDto,
@@ -50,6 +53,7 @@ import {
   BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
   BrowserReloadFieldsDto,
+  BrowserRequestTakeoverFieldsDto,
   BrowserSnapshotFieldsDto,
   type BrowserSnapshotMode,
   CLICK_COORD_MESSAGE,
@@ -58,14 +62,36 @@ import {
   DRAG_STEPS_COMPANION_MESSAGE,
   DRAG_STEPS_MESSAGE,
   DRAG_TO_MESSAGE,
+  decodeLiveFrame,
+  decodeLiveFrameHeader,
   EgressGeoJsonDto,
+  encodeLiveFrame,
   isValidIanaTimezone,
+  LIVE_FRAME_DEFAULT_QUALITY,
+  LIVE_FRAME_HEADER_BYTES,
+  LIVE_FRAME_LAST_SHA256_MESSAGE,
+  LIVE_FRAME_QUALITY_MAX,
+  LIVE_FRAME_QUALITY_MESSAGE,
+  LIVE_FRAME_QUALITY_MIN,
+  LiveFrameDto,
   LOCALE_BCP47_RE,
   MAX_BATCH_ACTIONS,
   MAX_CLICK_COORD,
   MAX_DRAG_STEPS,
+  MAX_OPERATOR_COORD,
+  MAX_OPERATOR_WHEEL_DELTA,
   MAX_SNAPSHOT_DEPTH,
   normalizeSnapshotCompanion,
+  OPERATOR_COMPANIONS_MESSAGE,
+  OPERATOR_INPUT_ACTIONS,
+  OPERATOR_INPUT_ACTIONS_MESSAGE,
+  OPERATOR_KEY_MAX_LENGTH,
+  OPERATOR_KEY_MESSAGE,
+  OPERATOR_MOUSE_BUTTON_MESSAGE,
+  OPERATOR_TEXT_MAX_LENGTH,
+  OperatorInputDto,
+  TAKEOVER_STATE_ACTIVE_MESSAGE,
+  TakeoverStateDto,
 } from "./browser-dto";
 
 /**
@@ -789,5 +815,351 @@ describe("EgressGeoJsonDto (untrusted third-party geo answers)", () => {
     ]) {
       expectInvalid(EgressGeoJsonDto, bad);
     }
+  });
+});
+
+// --- HITP Phase 1 PR 1: takeover/operator-input/live-frame DTOs + frame codec ---
+
+describe("HITP Phase 1 — takeover vocabulary and limits", () => {
+  test("the status list and limits pin their exact values", () => {
+    expect(BROWSER_TAKEOVER_STATUSES).toEqual(["none", "requested", "active"]);
+    expect(BROWSER_TAKEOVER_LIMITS).toEqual({
+      requestTtlMs: 300_000,
+      activeIdleMs: 300_000,
+      activeMaxMs: 900_000,
+      disconnectGraceMs: 30_000,
+    });
+  });
+});
+
+describe("BrowserRequestTakeoverFieldsDto", () => {
+  test("accepts an absent reason and trims a present one", () => {
+    expect(expectValid(BrowserRequestTakeoverFieldsDto, {})).toEqual({});
+    expect(expectValid(BrowserRequestTakeoverFieldsDto, { reason: "  need help  " })).toEqual({
+      reason: "need help",
+    });
+    expect(
+      expectValid(BrowserRequestTakeoverFieldsDto, {
+        reason: "x".repeat(BROWSER_TAKEOVER_REASON_MAX_LENGTH),
+      }),
+    ).toEqual({ reason: "x".repeat(BROWSER_TAKEOVER_REASON_MAX_LENGTH) });
+  });
+
+  test("a whitespace-only reason counts as absent (trim + blank-as-absent)", () => {
+    expect(expectValid(BrowserRequestTakeoverFieldsDto, { reason: "   " })).toEqual({});
+  });
+
+  test("rejects an over-long, control-carrying or non-string reason", () => {
+    expectInvalid(BrowserRequestTakeoverFieldsDto, {
+      reason: "x".repeat(BROWSER_TAKEOVER_REASON_MAX_LENGTH + 1),
+    });
+    expectInvalid(BrowserRequestTakeoverFieldsDto, { reason: "bad\u0007char" });
+    expectInvalid(BrowserRequestTakeoverFieldsDto, { reason: "bad\u007fchar" });
+    expectInvalid(BrowserRequestTakeoverFieldsDto, { reason: "line\nbreak" });
+    expectInvalid(BrowserRequestTakeoverFieldsDto, { reason: 42 });
+    expectInvalid(BrowserRequestTakeoverFieldsDto, { reason: null });
+  });
+
+  test("rejects unknown keys (strict options)", () => {
+    expectInvalid(BrowserRequestTakeoverFieldsDto, { reason: "x", sessionId: "s" });
+  });
+});
+
+describe("OperatorInputDto", () => {
+  test("accepts every whitelisted action with its companion fields", () => {
+    // mouse_move takes x+y only — a move carries no button.
+    expectValid(OperatorInputDto, { action: "mouse_move", x: 10, y: 20 });
+    for (const action of ["mouse_down", "mouse_up", "click", "dblclick"] as const) {
+      expectValid(OperatorInputDto, { action, x: 10, y: 20 });
+      expectValid(OperatorInputDto, { action, x: 10, y: 20, button: "middle" });
+    }
+    expectValid(OperatorInputDto, { action: "wheel", x: 10, y: 20, deltaX: 1.5, deltaY: -100 });
+    for (const action of ["key_down", "key_up", "key_press"] as const) {
+      expectValid(OperatorInputDto, { action, key: "w" });
+      expectValid(OperatorInputDto, { action, key: "Control" });
+    }
+    expectValid(OperatorInputDto, { action: "insert_text", text: "hello world" });
+  });
+
+  test("accepts fractional CSS-pixel coordinates and the range edges", () => {
+    expectValid(OperatorInputDto, { action: "mouse_move", x: 0, y: 0 });
+    expectValid(OperatorInputDto, { action: "mouse_move", x: 1.5, y: 99.75 });
+    expectValid(OperatorInputDto, {
+      action: "mouse_move",
+      x: MAX_OPERATOR_COORD,
+      y: MAX_OPERATOR_COORD,
+    });
+    expectValid(OperatorInputDto, {
+      action: "wheel",
+      x: 1,
+      y: 1,
+      deltaX: MAX_OPERATOR_WHEEL_DELTA,
+      deltaY: -MAX_OPERATOR_WHEEL_DELTA,
+    });
+  });
+
+  test("rejects out-of-range or non-finite coordinates and wheel deltas", () => {
+    for (const bad of [
+      { action: "mouse_move", x: -1, y: 0 },
+      { action: "mouse_move", x: 0, y: MAX_OPERATOR_COORD + 1 },
+      { action: "mouse_move", x: Number.NaN, y: 0 },
+      { action: "mouse_move", x: Number.POSITIVE_INFINITY, y: 0 },
+      { action: "mouse_move", x: "10", y: 0 },
+      { action: "wheel", x: 0, y: 0, deltaX: MAX_OPERATOR_WHEEL_DELTA + 1, deltaY: 0 },
+      { action: "wheel", x: 0, y: 0, deltaX: 0, deltaY: -MAX_OPERATOR_WHEEL_DELTA - 1 },
+      { action: "wheel", x: 0, y: 0, deltaX: Number.NaN, deltaY: 0 },
+    ]) {
+      expectInvalid(OperatorInputDto, bad);
+    }
+  });
+
+  test("enforces the companion rule per action", () => {
+    // Mouse actions need x+y; wheel needs x+y+deltaX+deltaY; keys need key; text needs text.
+    expectInvalid(OperatorInputDto, { action: "click", x: 10 });
+    expectInvalid(OperatorInputDto, { action: "click", y: 20 });
+    expectInvalid(OperatorInputDto, { action: "mouse_down", button: "left" });
+    // mouse_move forbids button (the dispatch ignores it); the button actions allow it.
+    expectInvalid(OperatorInputDto, { action: "mouse_move", x: 1, y: 2, button: "left" });
+    expectInvalid(OperatorInputDto, { action: "wheel", x: 1, y: 2, deltaX: 3 });
+    expectInvalid(OperatorInputDto, { action: "wheel", x: 1, y: 2 });
+    expectInvalid(OperatorInputDto, { action: "key_down" });
+    expectInvalid(OperatorInputDto, { action: "key_press", key: "w", x: 1, y: 2 });
+    expectInvalid(OperatorInputDto, { action: "insert_text" });
+    expectInvalid(OperatorInputDto, { action: "insert_text", text: "hi", key: "w" });
+    // Forbidden companions on the wrong action.
+    expectInvalid(OperatorInputDto, { action: "click", x: 1, y: 2, deltaX: 3, deltaY: 4 });
+    expectInvalid(OperatorInputDto, { action: "click", x: 1, y: 2, key: "w" });
+    expectInvalid(OperatorInputDto, { action: "click", x: 1, y: 2, text: "hi" });
+    expectInvalid(OperatorInputDto, {
+      action: "wheel",
+      x: 1,
+      y: 2,
+      deltaX: 3,
+      deltaY: 4,
+      button: "left",
+    });
+    expectInvalid(OperatorInputDto, { action: "key_down", key: "w", button: "left" });
+    expectInvalid(OperatorInputDto, { action: "key_down", key: "w", deltaX: 1, deltaY: 1 });
+    expectInvalid(OperatorInputDto, { action: "insert_text", text: "hi", x: 1, y: 2 });
+    // The failure carries the readable companion message.
+    const r = OperatorInputDto.validate({ action: "click", x: 1 });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(OPERATOR_COMPANIONS_MESSAGE);
+  });
+
+  test("rejects an unknown action with the actions message", () => {
+    const r = OperatorInputDto.validate({ action: "hover", x: 1, y: 2 });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(OPERATOR_INPUT_ACTIONS_MESSAGE);
+    expectInvalid(OperatorInputDto, { x: 1, y: 2 });
+  });
+
+  test("enforces the button whitelist", () => {
+    expectInvalid(OperatorInputDto, { action: "click", x: 1, y: 2, button: "right-ish" });
+    expectInvalid(OperatorInputDto, { action: "click", x: 1, y: 2, button: 1 });
+    const r = OperatorInputDto.validate({ action: "click", x: 1, y: 2, button: "aux" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(OPERATOR_MOUSE_BUTTON_MESSAGE);
+  });
+
+  test("enforces the key/text length bounds and the NUL ban", () => {
+    expectValid(OperatorInputDto, { action: "key_down", key: "k".repeat(OPERATOR_KEY_MAX_LENGTH) });
+    expectInvalid(OperatorInputDto, {
+      action: "key_down",
+      key: "k".repeat(OPERATOR_KEY_MAX_LENGTH + 1),
+    });
+    expectInvalid(OperatorInputDto, { action: "key_down", key: "" });
+    expectInvalid(OperatorInputDto, { action: "key_down", key: "a\u0000b" });
+    expectInvalid(OperatorInputDto, { action: "key_down", key: 42 });
+    expectValid(OperatorInputDto, {
+      action: "insert_text",
+      text: "t".repeat(OPERATOR_TEXT_MAX_LENGTH),
+    });
+    expectInvalid(OperatorInputDto, {
+      action: "insert_text",
+      text: "t".repeat(OPERATOR_TEXT_MAX_LENGTH + 1),
+    });
+    expectInvalid(OperatorInputDto, { action: "insert_text", text: "" });
+    expectInvalid(OperatorInputDto, { action: "insert_text", text: "a\u0000b" });
+    const r = OperatorInputDto.validate({ action: "key_down", key: "a\u0000b" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(OPERATOR_KEY_MESSAGE);
+  });
+
+  test("rejects unknown keys (strict options)", () => {
+    expectInvalid(OperatorInputDto, { action: "click", x: 1, y: 2, steps: 4 });
+    expectInvalid(OperatorInputDto, { action: "key_down", key: "w", leaseId: "lse_x" });
+  });
+
+  test("the emitted JSON schema carries the Matches/MaxLength hints", () => {
+    const schema = OperatorInputDto.toJsonSchema();
+    expect(schema.additionalProperties).toBe(false);
+    const props = schema.properties as Record<string, Record<string, unknown> | undefined>;
+    expect(props.key?.minLength).toBe(1);
+    expect(props.key?.maxLength).toBe(OPERATOR_KEY_MAX_LENGTH);
+    expect(props.key?.pattern).toBe("^[^\\u0000]+$");
+    expect(props.text?.maxLength).toBe(OPERATOR_TEXT_MAX_LENGTH);
+    expect(props.action?.enum).toEqual([...OPERATOR_INPUT_ACTIONS]);
+  });
+});
+
+describe("LiveFrameDto", () => {
+  test("accepts an empty body (all fields optional)", () => {
+    expect(expectValid(LiveFrameDto, {})).toEqual({});
+  });
+
+  test("enforces the quality bounds (int 20..85)", () => {
+    expectValid(LiveFrameDto, { quality: LIVE_FRAME_QUALITY_MIN });
+    expectValid(LiveFrameDto, { quality: LIVE_FRAME_QUALITY_MAX });
+    expectValid(LiveFrameDto, { quality: LIVE_FRAME_DEFAULT_QUALITY });
+    for (const bad of [
+      { quality: LIVE_FRAME_QUALITY_MIN - 1 },
+      { quality: LIVE_FRAME_QUALITY_MAX + 1 },
+      { quality: 65.5 },
+      { quality: "65" },
+      { quality: Number.NaN },
+    ]) {
+      expectInvalid(LiveFrameDto, bad);
+    }
+    const r = LiveFrameDto.validate({ quality: 19 });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(LIVE_FRAME_QUALITY_MESSAGE);
+  });
+
+  test("enforces the lastSha256 shape (64 lowercase hex)", () => {
+    expectValid(LiveFrameDto, { lastSha256: "a".repeat(64) });
+    expectValid(LiveFrameDto, { lastSha256: "0123456789abcdef".repeat(4) });
+    for (const bad of [
+      { lastSha256: "A".repeat(64) },
+      { lastSha256: "a".repeat(63) },
+      { lastSha256: "a".repeat(65) },
+      { lastSha256: "g".repeat(64) },
+      { lastSha256: 42 },
+    ]) {
+      expectInvalid(LiveFrameDto, bad);
+    }
+    const r = LiveFrameDto.validate({ lastSha256: "A".repeat(64) });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(LIVE_FRAME_LAST_SHA256_MESSAGE);
+  });
+
+  test("rejects unknown keys (strict options)", () => {
+    expectInvalid(LiveFrameDto, { quality: 65, scale: "css" });
+  });
+});
+
+describe("TakeoverStateDto", () => {
+  test("requires a boolean active flag", () => {
+    expect(expectValid(TakeoverStateDto, { active: true })).toEqual({ active: true });
+    expect(expectValid(TakeoverStateDto, { active: false })).toEqual({ active: false });
+    for (const bad of [{}, { active: "yes" }, { active: 1 }, { active: null }]) {
+      expectInvalid(TakeoverStateDto, bad);
+    }
+    const r = TakeoverStateDto.validate({ active: "yes" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.issues[0]?.message).toBe(TAKEOVER_STATE_ACTIVE_MESSAGE);
+  });
+
+  test("rejects unknown keys (strict options)", () => {
+    expectInvalid(TakeoverStateDto, { active: true, leaseId: "lse_x" });
+  });
+});
+
+describe("binary live-frame codec", () => {
+  const JPEG = new Uint8Array([
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9,
+  ]);
+
+  test("round-trips a full frame (header + JPEG)", () => {
+    const frame = encodeLiveFrame({ seq: 7, width: 1280, height: 720 }, JPEG);
+    expect(frame.length).toBe(LIVE_FRAME_HEADER_BYTES + JPEG.length);
+    const decoded = decodeLiveFrame(frame);
+    expect(decoded.header).toEqual({ seq: 7, width: 1280, height: 720 });
+    expect([...decoded.jpeg]).toEqual([...JPEG]);
+  });
+
+  test("writes the fixed 12-byte big-endian header (endianness pin)", () => {
+    const frame = encodeLiveFrame({ seq: 0x01020304, width: 0x0506, height: 0x0708 }, JPEG);
+    expect([...frame.slice(0, LIVE_FRAME_HEADER_BYTES)]).toEqual([
+      0x01,
+      0x02,
+      0x03,
+      0x04, // seq uint32 BE
+      0x05,
+      0x06, // width uint16 BE
+      0x07,
+      0x08, // height uint16 BE
+      0x00,
+      0x00,
+      0x00,
+      0x00, // reserved uint32 BE = 0
+    ]);
+    expect([...frame.slice(LIVE_FRAME_HEADER_BYTES)]).toEqual([...JPEG]);
+  });
+
+  test("decodes a header-only view (subarray with a byte offset)", () => {
+    const frame = encodeLiveFrame({ seq: 42, width: 800, height: 600 }, JPEG);
+    // A WS message buffer commonly carries the frame at a non-zero offset.
+    const padded = new Uint8Array(frame.length + 8);
+    padded.set(frame, 8);
+    const view = padded.subarray(8);
+    expect(decodeLiveFrameHeader(view.subarray(0, LIVE_FRAME_HEADER_BYTES))).toEqual({
+      seq: 42,
+      width: 800,
+      height: 600,
+    });
+    expect(decodeLiveFrame(view).header).toEqual({ seq: 42, width: 800, height: 600 });
+  });
+
+  test("accepts an empty JPEG payload (header-only frame)", () => {
+    const frame = encodeLiveFrame({ seq: 1, width: 1, height: 1 }, new Uint8Array(0));
+    expect(frame.length).toBe(LIVE_FRAME_HEADER_BYTES);
+    const decoded = decodeLiveFrame(frame);
+    expect(decoded.header).toEqual({ seq: 1, width: 1, height: 1 });
+    expect(decoded.jpeg.length).toBe(0);
+  });
+
+  test("rejects truncated buffers", () => {
+    for (const length of [0, 1, 11]) {
+      expect(() => decodeLiveFrameHeader(new Uint8Array(length))).toThrow(
+        `malformed live frame: expected at least ${LIVE_FRAME_HEADER_BYTES} header bytes, got ${length}`,
+      );
+    }
+    expect(() => decodeLiveFrame(new Uint8Array(5))).toThrow(/malformed live frame/);
+  });
+
+  test("rejects a non-zero reserved field", () => {
+    const frame = encodeLiveFrame({ seq: 1, width: 2, height: 3 }, JPEG);
+    const corrupted = new Uint8Array(frame);
+    new DataView(corrupted.buffer).setUint32(8, 1);
+    expect(() => decodeLiveFrameHeader(corrupted)).toThrow(
+      "malformed live frame: reserved header field must be 0, got 1",
+    );
+  });
+
+  test("rejects zero width/height on decode", () => {
+    const frame = encodeLiveFrame({ seq: 1, width: 2, height: 3 }, JPEG);
+    const corrupted = new Uint8Array(frame);
+    new DataView(corrupted.buffer).setUint16(4, 0);
+    expect(() => decodeLiveFrameHeader(corrupted)).toThrow(/width must be an integer between 1/);
+  });
+
+  test("encode validates the header ranges", () => {
+    for (const bad of [
+      { seq: -1, width: 1, height: 1 },
+      { seq: 0x1_0000_0000, width: 1, height: 1 },
+      { seq: 1.5, width: 1, height: 1 },
+      { seq: 1, width: 0, height: 1 },
+      { seq: 1, width: 1, height: 0 },
+      { seq: 1, width: 0x1_0000, height: 1 },
+      { seq: 1, width: 1, height: 0x1_0000 },
+      { seq: 1, width: 2.5, height: 1 },
+    ]) {
+      expect(() => encodeLiveFrame(bad, JPEG)).toThrow(RangeError);
+    }
+    // The range edges are accepted.
+    expect(encodeLiveFrame({ seq: 0xffffffff, width: 0xffff, height: 0xffff }, JPEG).length).toBe(
+      LIVE_FRAME_HEADER_BYTES + JPEG.length,
+    );
   });
 });

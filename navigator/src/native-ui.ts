@@ -153,10 +153,40 @@ function normalizeBaseKey(base: string): string | null {
 }
 
 /**
- * Whether a `press` key combo is a denied browser-chrome shortcut.
+ * The canonical modifier name of a key («Control» → "control", «Cmd» →
+ * "meta"), or null when the key is not a modifier. Exported for the shared
+ * input gate (navigator/src/input-gate.ts), which tracks currently-held
+ * modifiers per session.
+ */
+export function normalizeModifierKey(key: string): string | null {
+  const canonical = MODIFIER_ALIASES[key.trim().toLowerCase()];
+  return canonical ?? null;
+}
+
+/**
+ * Compose the canonical combo of the CURRENTLY-HELD modifiers with a new
+ * key/action — the stateful form of the browser-chrome shortcut check (HITP
+ * Phase 1): an atomic `press("Control+w")` is one combo, but
+ * `key_down("Control")` followed by `key_down("w")` / `key_press("w")` must
+ * be detected as the SAME denied combo ("control|w"), which a per-call check
+ * cannot see.
+ *
+ * The key string is parsed exactly like isBrowserChromeShortcut always did
+ * (case/whitespace/alias lenient, "Control++" base-plus handling, DigitN
+ * codes); the held modifiers are normalized through the same alias table and
+ * unioned with any modifiers spelled inside the key string itself. Returns
+ * the canonical `<sorted modifiers joined by +>|<base key>` string, or null
+ * when the key cannot be normalized (empty, or an unknown modifier — those
+ * are NOT denied here; Playwright's own validation rejects them fast).
+ *
  * Pure and exported for the unit tests.
  */
-export function isBrowserChromeShortcut(key: string): boolean {
+export function composeCombo(heldModifiers: Iterable<string>, key: string): string | null {
+  const mods = new Set<string>();
+  for (const held of heldModifiers) {
+    const canonical = normalizeModifierKey(held);
+    if (canonical !== null) mods.add(canonical);
+  }
   let working = key.trim();
   let baseOverride: string | null = null;
   if (working.endsWith("++")) {
@@ -168,17 +198,31 @@ export function isBrowserChromeShortcut(key: string): boolean {
     .split("+")
     .map((part) => part.trim().toLowerCase())
     .filter((part) => part !== "");
-  if (parts.length === 0) return false;
+  if (parts.length === 0) return null;
   const base = baseOverride ?? (parts[parts.length - 1] as string);
   const modParts = baseOverride !== null ? parts : parts.slice(0, -1);
-  const mods = new Set<string>();
   for (const mod of modParts) {
     const canonical = MODIFIER_ALIASES[mod];
-    if (canonical === undefined) return false; // unknown modifier — not denied here
+    if (canonical === undefined) return null; // unknown modifier — not denied here
     mods.add(canonical);
   }
   const normalizedBase = normalizeBaseKey(base);
-  if (normalizedBase === null) return false;
-  const canonical = `${[...mods].sort().join("+")}|${normalizedBase}`;
-  return DENIED_CHROME_SHORTCUTS.has(canonical);
+  if (normalizedBase === null) return null;
+  return `${[...mods].sort().join("+")}|${normalizedBase}`;
+}
+
+/** Whether a canonical combo (from composeCombo) is on the denylist. */
+export function isDeniedChromeCombo(combo: string): boolean {
+  return DENIED_CHROME_SHORTCUTS.has(combo);
+}
+
+/**
+ * Whether a `press` key combo is a denied browser-chrome shortcut.
+ * Pure and exported for the unit tests. With no held modifiers this is
+ * exactly the pre-HITP atomic check — composeCombo([], key) parses the combo
+ * string the same way the original matcher did.
+ */
+export function isBrowserChromeShortcut(key: string): boolean {
+  const combo = composeCombo([], key);
+  return combo !== null && isDeniedChromeCombo(combo);
 }

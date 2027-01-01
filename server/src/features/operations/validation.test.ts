@@ -108,10 +108,16 @@ describe("operations.wait params DTO", () => {
 
 describe("adapter-facing validators", () => {
   test("kind accepts the listed kinds and rejects anything else", () => {
-    for (const kind of ["sudo.exec", "secret.plain", "secret.inject", "secret.browser"] as const) {
+    for (const kind of [
+      "sudo.exec",
+      "secret.plain",
+      "secret.inject",
+      "secret.browser",
+      "browser.takeover",
+    ] as const) {
       expect(validateOperationKind(kind)).toBe(kind);
     }
-    for (const bad of ["browser.takeover", "sudo", "", 42, null, ["sudo.exec"]]) {
+    for (const bad of ["browser.unknown", "sudo", "", 42, null, ["sudo.exec"]]) {
       const error = catchBadRequest(() => validateOperationKind(bad));
       expect(error.code).toBe("bad_request");
     }

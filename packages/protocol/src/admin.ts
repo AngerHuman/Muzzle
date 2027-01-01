@@ -6,6 +6,7 @@
  * checked before it may touch page state).
  */
 
+import type { BrowserTakeoverStatus } from "./browser-takeover";
 import type { OperationStatus } from "./operations";
 import { type ExclaveSudoState, type SudoGrantAlg, type SudoRequestListItem } from "./sudo";
 import type { UpdateStatus } from "./update";
@@ -444,6 +445,25 @@ export interface AdminOperationProjection {
   errorCode?: string;
 }
 
+/**
+ * The compact, metadata-only takeover projection carried by the
+ * `browser.takeover.updated` admin event (HITP Phase 1; PR 4 wires the
+ * broadcast). Metadata only — never pixels, keystrokes, typed text,
+ * coordinates, lease ids or tickets — so one event stays far below
+ * `ADMIN_EVENT_MAX_BYTES`. `expiresAt` is the ISO timestamp of the current
+ * state's deadline (request TTL / active max / disconnect grace), null when
+ * no deadline applies; `operationId`/`claimedBy` are null for an
+ * operator-initiated takeover with no linked operation.
+ */
+export interface BrowserTakeoverUpdatedPayload {
+  sessionId: string;
+  status: BrowserTakeoverStatus;
+  operationId: string | null;
+  reason: string | null;
+  claimedBy: string | null;
+  expiresAt: string | null;
+}
+
 /** Events pushed by the admin hub over `GET /ws/admin` (cookie-authenticated). */
 export type AdminEvent =
   | {
@@ -486,6 +506,13 @@ export type AdminEvent =
    */
   | { type: "operation.created"; operation: AdminOperationProjection }
   | { type: "operation.updated"; operation: AdminOperationProjection }
+  /**
+   * Browser takeover (HITP Phase 1): the takeover state of one browser
+   * session changed (requested/claimed/released/expired). Carries the compact
+   * metadata-only projection — never input payloads or frame bytes. PR 4
+   * wires the broadcast; no server behavior changes before that.
+   */
+  | { type: "browser.takeover.updated"; takeover: BrowserTakeoverUpdatedPayload }
   // Secret mutations: the exclaves page ignores them, but they are part of
   // the admin contract (current: server/README.md §8) — the union must stay complete so
   // exhaustiveness checks keep meaning something.

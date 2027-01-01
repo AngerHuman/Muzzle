@@ -297,7 +297,7 @@ describe("createOperation", () => {
       createOperation(h.deps, {
         exclaveId: EXCLAVE_A,
         sessionId: null,
-        kind: "browser.takeover" as "sudo.exec",
+        kind: "browser.unknown" as "sudo.exec",
         requiresApproval: true,
         requestPayload: {},
         summary: "Take over",
