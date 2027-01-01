@@ -34,7 +34,6 @@ import type { ValidatorClass } from "@muzzle/validator";
 import { isRecord } from "../../core/validation";
 import {
   ArtifactIdPathDto,
-  isNavigatorChallengeState,
   type NavigatorAct,
   NavigatorActAnswerDto,
   type NavigatorActResult,
@@ -322,40 +321,20 @@ export class NavigatorClient {
       undefined,
       options.signal,
     );
-    const record = isRecord(raw) ? raw : {};
-    const parsed = NavigatorNavigateAnswerDto.validate(record);
-    const challenge = record.challenge;
-    if (!parsed.ok || !isNavigatorChallengeState(challenge)) {
-      throw new NavigatorError(
-        "navigator answered a malformed navigate answer",
-        502,
-        "malformed_response",
-      );
-    }
-    return {
-      ok: parsed.value.ok,
-      url: parsed.value.url,
-      title: parsed.value.title,
-      challenge,
-      ...(parsed.value.httpStatus !== undefined ? { httpStatus: parsed.value.httpStatus } : {}),
-      // SpeedUp Phase 2: opt-in includeSnapshot pass-through.
-      ...(parsed.value.snapshot !== undefined ? { snapshot: parsed.value.snapshot } : {}),
-      ...(parsed.value.snapshotOmitted !== undefined
-        ? { snapshotOmitted: parsed.value.snapshotOmitted }
-        : {}),
-      // 0.9.21: the effective snapshot mode pass-through (audit telemetry).
-      ...(parsed.value.snapshotModeEffective !== undefined
-        ? { snapshotModeEffective: parsed.value.snapshotModeEffective }
-        : {}),
-      // 0.9.3: opt-in inline screenshot pass-through.
-      ...(parsed.value.screenshot !== undefined ? { screenshot: parsed.value.screenshot } : {}),
-      ...(parsed.value.screenshotOmitted !== undefined
-        ? { screenshotOmitted: parsed.value.screenshotOmitted }
-        : {}),
-      ...(parsed.value.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
-      // Navigator file download support: metadata-only descriptor pass-through.
-      ...(parsed.value.download !== undefined ? { download: parsed.value.download } : {}),
-    };
+    const value = NavigatorNavigateAnswerDto.validateOrThrow(
+      isRecord(raw) ? raw : {},
+      () =>
+        new NavigatorError(
+          "navigator answered a malformed navigate answer",
+          502,
+          "malformed_response",
+        ),
+    );
+    // The validated value carries every answer field (challenge included);
+    // unknown keys were stripped by the tolerant DTO parse. An explicit
+    // screenshotUnchanged: false passes through — runtime consumers check
+    // === true, so false is equivalent to absent for them.
+    return { ...value };
   }
 
   /**
@@ -393,40 +372,16 @@ export class NavigatorClient {
       undefined,
       options.signal,
     );
-    const record = isRecord(raw) ? raw : {};
-    const parsed = NavigatorReloadAnswerDto.validate(record);
-    const challenge = record.challenge;
-    if (!parsed.ok || !isNavigatorChallengeState(challenge)) {
-      throw new NavigatorError(
-        "navigator answered a malformed reload answer",
-        502,
-        "malformed_response",
-      );
-    }
-    return {
-      ok: parsed.value.ok,
-      url: parsed.value.url,
-      title: parsed.value.title,
-      challenge,
-      ...(parsed.value.httpStatus !== undefined ? { httpStatus: parsed.value.httpStatus } : {}),
-      // SpeedUp Phase 2: opt-in includeSnapshot pass-through.
-      ...(parsed.value.snapshot !== undefined ? { snapshot: parsed.value.snapshot } : {}),
-      ...(parsed.value.snapshotOmitted !== undefined
-        ? { snapshotOmitted: parsed.value.snapshotOmitted }
-        : {}),
-      // 0.9.21: the effective snapshot mode pass-through (audit telemetry).
-      ...(parsed.value.snapshotModeEffective !== undefined
-        ? { snapshotModeEffective: parsed.value.snapshotModeEffective }
-        : {}),
-      // 0.9.3: opt-in inline screenshot pass-through.
-      ...(parsed.value.screenshot !== undefined ? { screenshot: parsed.value.screenshot } : {}),
-      ...(parsed.value.screenshotOmitted !== undefined
-        ? { screenshotOmitted: parsed.value.screenshotOmitted }
-        : {}),
-      ...(parsed.value.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
-      // Navigator file download support: metadata-only descriptor pass-through.
-      ...(parsed.value.download !== undefined ? { download: parsed.value.download } : {}),
-    };
+    const value = NavigatorReloadAnswerDto.validateOrThrow(
+      isRecord(raw) ? raw : {},
+      () =>
+        new NavigatorError(
+          "navigator answered a malformed reload answer",
+          502,
+          "malformed_response",
+        ),
+    );
+    return { ...value };
   }
 
   async snapshot(
@@ -456,25 +411,16 @@ export class NavigatorClient {
       undefined,
       options.signal,
     );
-    const record = isRecord(raw) ? raw : {};
-    const parsed = NavigatorSnapshotAnswerDto.validate(record);
-    const challenge = record.challenge;
-    if (!parsed.ok || !isNavigatorChallengeState(challenge)) {
-      throw new NavigatorError(
-        "navigator answered a malformed snapshot answer",
-        502,
-        "malformed_response",
-      );
-    }
-    return {
-      ok: parsed.value.ok,
-      snapshot: parsed.value.snapshot,
-      challenge,
-      // 0.9.21: the effective mode pass-through (audit telemetry).
-      ...(parsed.value.modeEffective !== undefined
-        ? { modeEffective: parsed.value.modeEffective }
-        : {}),
-    };
+    const value = NavigatorSnapshotAnswerDto.validateOrThrow(
+      isRecord(raw) ? raw : {},
+      () =>
+        new NavigatorError(
+          "navigator answered a malformed snapshot answer",
+          502,
+          "malformed_response",
+        ),
+    );
+    return { ...value };
   }
 
   /**
@@ -523,33 +469,18 @@ export class NavigatorClient {
       undefined,
       opts.signal,
     );
-    const record = isRecord(raw) ? raw : {};
-    const parsed = NavigatorFillSecretAnswerDto.validate(record);
-    if (!parsed.ok) {
-      throw new NavigatorError(
-        "navigator answered a malformed fill-secret answer",
-        502,
-        "malformed_response",
-      );
-    }
-    // challenge is optional here; when present it must be well-formed.
-    let challenge: NavigatorChallengeState | undefined;
-    if (record.challenge !== undefined) {
-      if (!isNavigatorChallengeState(record.challenge)) {
-        throw new NavigatorError(
+    // challenge is optional here (version skew); when present the nested
+    // DTO validates it — a malformed challenge fails the same parse.
+    const value = NavigatorFillSecretAnswerDto.validateOrThrow(
+      isRecord(raw) ? raw : {},
+      () =>
+        new NavigatorError(
           "navigator answered a malformed fill-secret answer",
           502,
           "malformed_response",
-        );
-      }
-      challenge = record.challenge;
-    }
-    return {
-      ok: parsed.value.ok,
-      filled: parsed.value.filled,
-      status: parsed.value.status,
-      ...(challenge !== undefined ? { challenge } : {}),
-    };
+        ),
+    );
+    return { ...value };
   }
 
   screenshot(
@@ -608,15 +539,19 @@ export class NavigatorClient {
       opts.signal,
     );
     const record = isRecord(raw) ? raw : {};
-    const parsed = MediaArtifactDescriptorDto.validate(record.artifact);
-    if (!parsed.ok) {
-      throw new NavigatorError(
-        "navigator answered a malformed artifact descriptor",
-        502,
-        "malformed_response",
-      );
-    }
-    return { ok: true, artifact: parsed.value };
+    // Direct STRICT validation of record.artifact only (unknown keys
+    // rejected) — the method-specific manual-path contract: the envelope
+    // ok flag is not validated here and the answer normalizes to ok:true.
+    const artifact = MediaArtifactDescriptorDto.validateOrThrow(
+      record.artifact,
+      () =>
+        new NavigatorError(
+          "navigator answered a malformed artifact descriptor",
+          502,
+          "malformed_response",
+        ),
+    );
+    return { ok: true, artifact };
   }
 
   /**
@@ -639,28 +574,33 @@ export class NavigatorClient {
       opts.signal,
     );
     const record = isRecord(raw) ? raw : {};
-    const answer = NavigatorCloseAnswerDto.validate(record);
-    if (!answer.ok) {
-      throw new NavigatorError(
-        "navigator answered a malformed close answer",
-        502,
-        "malformed_response",
-      );
-    }
+    const answer = NavigatorCloseAnswerDto.validateOrThrow(
+      record,
+      () =>
+        new NavigatorError(
+          "navigator answered a malformed close answer",
+          502,
+          "malformed_response",
+        ),
+    );
     const profileSaved =
-      answer.value.profileSaved !== undefined ? { profileSaved: answer.value.profileSaved } : {};
+      answer.profileSaved !== undefined ? { profileSaved: answer.profileSaved } : {};
     if (record.recording === undefined) {
       return { ok: true, ...profileSaved };
     }
-    const parsed = MediaArtifactDescriptorDto.validate(record.recording);
-    if (!parsed.ok) {
-      throw new NavigatorError(
-        "navigator answered a malformed recording descriptor",
-        502,
-        "malformed_response",
-      );
-    }
-    return { ok: true, recording: parsed.value, ...profileSaved };
+    // Direct STRICT validation of record.recording (unknown keys rejected)
+    // with its own method-specific message — kept separate from the close
+    // answer parse so the two failure modes stay distinguishable.
+    const recording = MediaArtifactDescriptorDto.validateOrThrow(
+      record.recording,
+      () =>
+        new NavigatorError(
+          "navigator answered a malformed recording descriptor",
+          502,
+          "malformed_response",
+        ),
+    );
+    return { ok: true, recording, ...profileSaved };
   }
 
   /**
@@ -669,10 +609,10 @@ export class NavigatorClient {
    * is already gone (fail-closed) and the startup gc sweep re-cleans orphans.
    */
   deleteProfile(profileId: string): Promise<{ ok: boolean; deleted: boolean }> {
-    const parsed = SessionIdPathDto.validate({ sessionId: profileId });
-    if (!parsed.ok) {
-      throw new NavigatorError("malformed profile id", 0, "bad_request");
-    }
+    SessionIdPathDto.validateOrThrow(
+      { sessionId: profileId },
+      () => new NavigatorError("malformed profile id", 0, "bad_request"),
+    );
     return this.callDto(
       NavigatorDeletedAnswerDto,
       "DELETE",
@@ -710,16 +650,19 @@ export class NavigatorClient {
     artifactId: string,
     opts: { range?: string; timeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<Response> {
-    const parsedSession = SessionIdPathDto.validate({ sessionId });
-    const parsedArtifact = ArtifactIdPathDto.validate({ artifactId });
-    if (!parsedSession.ok || !parsedArtifact.ok) {
-      throw new NavigatorError("malformed artifact path", 0, "bad_request");
-    }
+    SessionIdPathDto.validateOrThrow(
+      { sessionId },
+      () => new NavigatorError("malformed artifact path", 0, "bad_request"),
+    );
+    ArtifactIdPathDto.validateOrThrow(
+      { artifactId },
+      () => new NavigatorError("malformed artifact path", 0, "bad_request"),
+    );
     if (opts.range !== undefined) {
-      const parsedRange = MediaRangeHeaderDto.validate({ range: opts.range });
-      if (!parsedRange.ok) {
-        throw new NavigatorError("malformed Range header", 0, "bad_request");
-      }
+      MediaRangeHeaderDto.validateOrThrow(
+        { range: opts.range },
+        () => new NavigatorError("malformed Range header", 0, "bad_request"),
+      );
     }
     this.assertTransportAllowed();
     const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
