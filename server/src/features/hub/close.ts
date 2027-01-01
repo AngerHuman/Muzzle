@@ -5,7 +5,7 @@ import type { CloseReason } from "./types";
 /**
  * The frozen `CloseReason` table mapped onto wire close codes — the single
  * source for both directions: the exclave TCP transport closes tunnels with
- * these codes, and the ports-v2 translation maps an observed code back onto
+ * these codes, and the tunnel-ports translation maps an observed code back onto
  * the reason vocabulary. One table, one reverse map, next to `CloseReason`.
  *
  * Every code is typed `WireCloseCode` (SSOT-10): the server only ever sends

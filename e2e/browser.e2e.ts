@@ -3009,7 +3009,7 @@ test("F05b: an explicit short-deadline op answers one structured op_timeout with
 
     // The aborted in-flight capture did not poison the session: a follow-up
     // read-only op on the same session still succeeds. (The no-double-response
-    // guarantee itself is unit-tested in server ports-v2.test.ts.)
+    // guarantee itself is unit-tested in server tunnel-ports.test.ts.)
     const late = await callOp(ctx.conn, "browser.snapshot", { sessionId });
     ctx.opResponses.push(late.raw);
     expect(late.ok).toBe(true);

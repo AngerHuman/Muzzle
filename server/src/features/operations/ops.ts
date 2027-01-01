@@ -141,7 +141,7 @@ export function createOperationsOpsHandler(deps: OperationsServiceDeps): Exclave
     },
     "operations.wait": async (conn, opId, params, payload) => {
       const validated = validateOperationsWaitParams(params);
-      // The effective Hub deadline (ports-v2 clamps the caller's deadline to
+      // The effective Hub deadline (tunnel-ports clamps the caller's deadline to
       // the matrix cap and stamps it on the payload); absent, non-finite or
       // non-positive → the matrix cap (defense in depth: a NaN/Infinity
       // deadline must never widen the wait).

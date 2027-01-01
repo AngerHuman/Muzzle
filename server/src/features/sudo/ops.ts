@@ -26,7 +26,7 @@ import {
  * - **No rate gate.** `composeExclaveOps` applies one shared sliding window
  *   (`opsLimit / opsWindowMs`) across every composed handler, so `sudo.*`
  *   shares the `secrets.*` budget instead of doubling it.
- * - **No `retryable` flag.** The hub's error matrix (`ports-v2.ts`) stamps it
+ * - **No `retryable` flag.** The hub's error matrix (`tunnel-ports.ts`) stamps it
  *   on every `ErrorMessage`; the frame here carries code + message + details.
  *
  * Since 0.10.0 PR 2 `sudo.status` is RETIRED: the request lifecycle lives in

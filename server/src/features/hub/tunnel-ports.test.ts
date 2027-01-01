@@ -1,5 +1,5 @@
 /**
- * ports-v2 tests: the v2 port factory driven against the real domain objects
+ * tunnel-ports tests: the tunnel port factory driven against the real domain objects
  * (in-memory db, Hub, vault ops handler) with a fake `Tunnel` per connection.
  * The kernel is not under test here — the ports are exercised exactly as the
  * `HubServer` drives them.
@@ -32,8 +32,8 @@ import { PRODUCT_VERSION } from "../../core/version";
 import { Auth } from "../auth";
 import { createVaultOpsHandler } from "../vault";
 import type { AdminChannel, ExclaveOpsHandler } from "./ports";
-import { createHubPortsV2, type HubPortsV2, type HubPortsV2Deps } from "./ports-v2";
 import { Hub } from "./service";
+import { createTunnelHubPorts, type TunnelHubPorts, type TunnelHubPortsDeps } from "./tunnel-ports";
 
 const FP_A = "a".repeat(64);
 const FP_B = "b".repeat(64);
@@ -113,7 +113,7 @@ interface Rig {
   auth: Auth;
   hub: Hub;
   ops: ExclaveOpsHandler;
-  ports: HubPortsV2;
+  ports: TunnelHubPorts;
   cleanup(): void;
 }
 
@@ -121,7 +121,7 @@ let rig: Rig | undefined;
 
 function makeRig(
   overrides: Partial<ServerConfig> = {},
-  portDeps: Partial<HubPortsV2Deps> = {},
+  portDeps: Partial<TunnelHubPortsDeps> = {},
 ): Rig {
   const config = loadConfig(overrides, {});
   const db = openDatabase(":memory:");
@@ -132,7 +132,7 @@ function makeRig(
   const hub = new Hub(db, config);
   // `portDeps` layers optional hooks (or an ops override) on top of the
   // vault handler the domain objects use.
-  const ports = createHubPortsV2({ auth, db, hub, config, ops, ...portDeps });
+  const ports = createTunnelHubPorts({ auth, db, hub, config, ops, ...portDeps });
 
   rig = {
     config,

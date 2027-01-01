@@ -19,7 +19,7 @@ import type { CloseReason } from "./types";
  * Session lifecycle: slot arbitration, session rows, and presence events.
  * Presence events and admin fan-out are delegated to `Presence` and `AdminBus`;
  * this module never inspects sockets. Op dispatch and audit logging live in
- * the transport adapter (`ports-v2.ts`).
+ * the transport adapter (`tunnel-ports.ts`).
  */
 export class SessionLifecycle {
   constructor(
@@ -127,7 +127,7 @@ export class SessionLifecycle {
 
   /**
    * Creates the session row and installs the slot. The v2 WELCOME is sent by
-   * the tunnel kernel in `onHello` (ports-v2.ts), not here. Returns false
+   * the tunnel kernel in `onHello` (tunnel-ports.ts), not here. Returns false
    * when the row could not be installed — every partial mutation is rolled
    * back (T3) so a failed admission leaves no slot, no row and no staged
    * state behind.

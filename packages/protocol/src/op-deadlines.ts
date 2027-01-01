@@ -9,7 +9,7 @@
  * - The CLIENT deadline (`opClientDeadlineMs`) is the local wait an exclave
  *   client (clients/basic `TcpApi`, the e2e wire driver) arms for one op.
  * - The HUB deadline (`opHubDeadlineMs`) is the cap the Hub enforces on the
- *   caller's `op.deadlineMs` (server `ports-v2.ts`): the Hub aborts the
+ *   caller's `op.deadlineMs` (server `tunnel-ports.ts`): the Hub aborts the
  *   in-flight work and answers one structured `op_timeout` error when it
  *   fires. It is strictly below the client deadline, so a well-behaved
  *   client always receives the structured `op_timeout` answer before its own
