@@ -22,6 +22,7 @@ import {
   BrowserOpenInputDto,
   BrowserProfileDeleteInputDto,
   BrowserProfilesListInputDto,
+  BrowserRequestTakeoverInputDto,
   FillSecretDto,
   NavigateDto,
   ReloadDto,
@@ -55,7 +56,7 @@ const ALL_TOOLS: Tool[] = [
   new CancelOperationTool(stubApi),
 ];
 
-/** The 18 agent-facing tool names (the deleted registry's CATALOG_TOOL_NAMES). */
+/** The 19 agent-facing tool names (the deleted registry's CATALOG_TOOL_NAMES). */
 const TOOL_NAMES = [
   "get_plain_secret",
   "list_secrets",
@@ -67,6 +68,7 @@ const TOOL_NAMES = [
   "browser_snapshot",
   "browser_act",
   "browser_fill_secret",
+  "browser_request_takeover",
   "browser_screenshot",
   "browser_downloads",
   "browser_download_save",
@@ -205,6 +207,10 @@ const PARITY: Record<ToolName, ToolParityFixture> = {
       { sessionId: "s1", secretKey: "site_login", ref: "e3", field: "username" },
     ],
   },
+  browser_request_takeover: {
+    dto: BrowserRequestTakeoverInputDto,
+    validInputs: [{ sessionId: "s1" }, { sessionId: "s1", reason: "Please solve the CAPTCHA" }],
+  },
   browser_screenshot: {
     dto: SessionIdDto,
     validInputs: [{ sessionId: "s1" }],
@@ -285,7 +291,7 @@ const PROBE_UNIVERSE = [
 ];
 
 describe("tool catalog serialization (0.9.7)", () => {
-  test("the catalog is the 18 agent-facing tools", () => {
+  test("the catalog is the 19 agent-facing tools", () => {
     expect(ALL_TOOLS.map((t) => t.name).sort()).toEqual([...TOOL_NAMES].sort());
   });
 

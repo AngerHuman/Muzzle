@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import type { DownloadArtifactDescriptor } from "@muzzle/protocol/egress-policy";
+import type {
+  OperationClaimResult,
+  OperationSnapshot,
+  OperationsWaitResult,
+} from "@muzzle/protocol/operations";
 import { OPS_METHOD_NAMES } from "@muzzle/protocol/vocabulary";
 import {
   Api,
@@ -13,6 +18,7 @@ import {
   type BrowserOpenParams,
   type BrowserOpenResult,
   type BrowserProfilesListResult,
+  type BrowserRequestTakeoverResult,
   type BrowserScreenshotResult,
   type BrowserSnapshotResult,
   type InjectResult,
@@ -32,6 +38,7 @@ import {
   BrowserProfileDeleteTool,
   BrowserProfilesListTool,
   BrowserReloadTool,
+  BrowserRequestTakeoverTool,
   BrowserScreenshotTool,
   BrowserSnapshotTool,
   BrowserTool,
@@ -58,6 +65,13 @@ class MockBrowserApi extends Api {
   navigateResult?: BrowserNavigateResult;
   /** 0.9.19: when set, browserReload answers this instead of the default. */
   reloadResult?: BrowserNavigateResult;
+  /** HITP PR 3: when set, browserRequestTakeover answers this instead of the default. */
+  takeoverResult?: BrowserRequestTakeoverResult;
+  /** HITP PR 3: queued operationWait answers for the takeover tool's inline wait. */
+  readonly operationWaitQueue: OperationSnapshot[] = [];
+  private lastWaitSnapshot: OperationSnapshot | null = null;
+  /** HITP PR 3: the operationClaim answer for the takeover tool. */
+  operationClaimResult: OperationClaimResult | null = null;
   /** 0.9.3: when set, browserAct answers this instead of { ok: true }. */
   actResult?: BrowserActResult;
   /** When set, browserNavigate/browserAct answers carry this download descriptor. */
@@ -209,6 +223,21 @@ class MockBrowserApi extends Api {
     return { ok: true };
   }
 
+  async browserRequestTakeover(
+    sessionId: string,
+    reason?: string,
+  ): Promise<BrowserRequestTakeoverResult> {
+    this.record("browserRequestTakeover", [sessionId, reason]);
+    return (
+      this.takeoverResult ?? {
+        operationId: `op_${"a".repeat(48)}`,
+        status: "waiting_human",
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        sessionId,
+      }
+    );
+  }
+
   // --- unused Api members (stubs so MockBrowserApi stays a valid Api) -----
 
   async get(): Promise<string> {
@@ -238,11 +267,18 @@ class MockBrowserApi extends Api {
   operationGet(): Promise<never> {
     throw new Error("muzzle: not wired");
   }
-  operationWait(): Promise<never> {
-    throw new Error("muzzle: not wired");
+  operationWait(): Promise<OperationsWaitResult> {
+    // HITP PR 3: queued answers for the takeover tool's inline wait; when
+    // the queue runs dry the last answer repeats (the poll loop re-reads
+    // the same still-active state until its budget elapses).
+    const next = this.operationWaitQueue.shift() ?? this.lastWaitSnapshot;
+    if (next === null) throw new Error("muzzle: not wired");
+    this.lastWaitSnapshot = next;
+    return Promise.resolve(next);
   }
-  operationClaim(): Promise<never> {
-    throw new Error("muzzle: not wired");
+  operationClaim(): Promise<OperationClaimResult> {
+    if (this.operationClaimResult === null) throw new Error("muzzle: not wired");
+    return Promise.resolve(this.operationClaimResult);
   }
   operationCancel(): Promise<never> {
     throw new Error("muzzle: not wired");
@@ -1823,7 +1859,7 @@ describe("browser_profile_delete", () => {
 });
 
 describe("tool metadata", () => {
-  test("all twelve tools have distinct names and non-empty descriptions", () => {
+  test("all thirteen tools have distinct names and non-empty descriptions", () => {
     const api = new MockBrowserApi();
     const tools = [
       new BrowserOpenTool(api),
@@ -1832,6 +1868,7 @@ describe("tool metadata", () => {
       new BrowserSnapshotTool(api),
       new BrowserActTool(api),
       new BrowserFillSecretTool(api),
+      new BrowserRequestTakeoverTool(api),
       new BrowserScreenshotTool(api),
       new BrowserDownloadsTool(api),
       new BrowserDownloadSaveTool(api),
@@ -1847,6 +1884,7 @@ describe("tool metadata", () => {
       "browser_snapshot",
       "browser_act",
       "browser_fill_secret",
+      "browser_request_takeover",
       "browser_screenshot",
       "browser_downloads",
       "browser_download_save",
@@ -1854,7 +1892,7 @@ describe("tool metadata", () => {
       "browser_profiles_list",
       "browser_profile_delete",
     ]);
-    expect(new Set(names).size).toBe(12);
+    expect(new Set(names).size).toBe(13);
     for (const tool of tools) {
       expect(tool.description.length).toBeGreaterThan(20);
       expect(tool.inputSchema).toBeDefined();
@@ -1870,6 +1908,7 @@ describe("tool metadata", () => {
       new BrowserSnapshotTool(api),
       new BrowserActTool(api),
       new BrowserFillSecretTool(api),
+      new BrowserRequestTakeoverTool(api),
       new BrowserScreenshotTool(api),
       new BrowserDownloadsTool(api),
       new BrowserDownloadSaveTool(api),
@@ -2028,6 +2067,7 @@ function allBrowserTools(api: Api) {
     new BrowserSnapshotTool(api),
     new BrowserActTool(api),
     new BrowserFillSecretTool(api),
+    new BrowserRequestTakeoverTool(api),
     new BrowserScreenshotTool(api),
     new BrowserDownloadsTool(api),
     new BrowserDownloadSaveTool(api),
@@ -2056,7 +2096,7 @@ function errorOf(response: McpResponse | undefined): { code: number; message: st
 }
 
 describe("MCP tools/list", () => {
-  test("lists all twelve browser tools with action-only schemas", async () => {
+  test("lists all thirteen browser tools with action-only schemas", async () => {
     const handler = makeMcpHandler(new MockBrowserApi());
     // Legacy handshake first.
     await handler.handle({ id: 1, method: "initialize", params: {} });
@@ -2076,6 +2116,7 @@ describe("MCP tools/list", () => {
       "browser_snapshot",
       "browser_act",
       "browser_fill_secret",
+      "browser_request_takeover",
       "browser_screenshot",
       "browser_downloads",
       "browser_download_save",
@@ -2310,7 +2351,7 @@ describe("MCP tools/call", () => {
     const list = await handler.handle({ id: 2, method: "tools/list", params: {} });
     expect(resultOf(list).resultType).toBe("complete");
     const tools = JSON.parse(JSON.stringify(resultOf(list).tools)) as { name: string }[];
-    expect(tools).toHaveLength(12);
+    expect(tools).toHaveLength(13);
 
     const call = await handler.handle({
       id: 3,
@@ -2333,6 +2374,7 @@ describe("BROWSER_TOOLS catalog (F13)", () => {
     ["browser_snapshot", "browser.snapshot"],
     ["browser_act", "browser.act"],
     ["browser_fill_secret", "browser.fill_secret"],
+    ["browser_request_takeover", "browser.request_takeover"],
     ["browser_screenshot", "browser.screenshot"],
     ["browser_downloads", "browser.downloads"],
     ["browser_close", "browser.close"],
@@ -2353,6 +2395,7 @@ describe("BROWSER_TOOLS catalog (F13)", () => {
     "browser_snapshot",
     "browser_act",
     "browser_fill_secret",
+    "browser_request_takeover",
     "browser_screenshot",
     "browser_downloads",
     "browser_download_save",
@@ -2361,7 +2404,7 @@ describe("BROWSER_TOOLS catalog (F13)", () => {
     "browser_profile_delete",
   ];
 
-  test("the catalog instantiates exactly the twelve browser tools in wire order", () => {
+  test("the catalog instantiates exactly the thirteen browser tools in wire order", () => {
     // The constructor only stores the api; no call is made.
     const stub = {} as Api;
     const tools = BROWSER_TOOLS.map((BrowserTool) => new BrowserTool(stub));
@@ -2592,7 +2635,7 @@ describe("browser_open tool egress identity plumbing (0.9.18)", () => {
 // --- CR16-02: the real registration loop (src/index.ts delegates to it) -------
 
 describe("browser tool registration loop (registerBrowserTools)", () => {
-  test("instantiates all twelve tools in BROWSER_TOOLS order on the shared skeleton", () => {
+  test("instantiates all thirteen tools in BROWSER_TOOLS order on the shared skeleton", () => {
     const api = new MockBrowserApi();
     const tools = registerBrowserTools(api, new OperationContinuationRegistry());
     expect(tools.map((t) => t.name)).toEqual([
@@ -2602,6 +2645,7 @@ describe("browser tool registration loop (registerBrowserTools)", () => {
       "browser_snapshot",
       "browser_act",
       "browser_fill_secret",
+      "browser_request_takeover",
       "browser_screenshot",
       "browser_downloads",
       "browser_download_save",
@@ -2615,16 +2659,22 @@ describe("browser tool registration loop (registerBrowserTools)", () => {
     }
   });
 
-  test("registers exactly the fill tool's continuation (instanceof gate)", () => {
+  test("registers exactly the fill and takeover tools' continuations (instanceof gate)", () => {
     const api = new MockBrowserApi();
     const continuations = new OperationContinuationRegistry();
     const tools = registerBrowserTools(api, continuations);
     const fill = tools.find((t) => t instanceof BrowserFillSecretTool);
     expect(fill).toBeInstanceOf(BrowserFillSecretTool);
-    // The one registered continuation is the fill tool's own adapter, so
-    // wait_for_operation claims a ready secret.browser operation through it.
+    // The registered continuations are the two tools' own adapters, so
+    // wait_for_operation claims a ready secret.browser / browser.takeover
+    // operation through them.
     expect(continuations.resolve("secret.browser")).toBe(
       (fill as BrowserFillSecretTool).continuation,
+    );
+    const takeover = tools.find((t) => t instanceof BrowserRequestTakeoverTool);
+    expect(takeover).toBeInstanceOf(BrowserRequestTakeoverTool);
+    expect(continuations.resolve("browser.takeover")).toBe(
+      (takeover as BrowserRequestTakeoverTool).continuation,
     );
   });
 
@@ -2633,5 +2683,137 @@ describe("browser tool registration loop (registerBrowserTools)", () => {
     const tools = registerBrowserTools(api, new OperationContinuationRegistry());
     const flagged = tools.filter((t) => t.acceptsUndefinedInput).map((t) => t.name);
     expect(flagged).toEqual(["browser_open", "browser_profiles_list"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HITP Phase 1 PR 3: the browser_request_takeover tool.
+// ---------------------------------------------------------------------------
+
+describe("browser_request_takeover tool (HITP PR 3)", () => {
+  const OPERATION_ID = `op_${"a".repeat(48)}`;
+
+  function takeoverSnapshot(overrides: Partial<OperationSnapshot> = {}): OperationSnapshot {
+    return {
+      operationId: OPERATION_ID,
+      kind: "browser.takeover",
+      status: "waiting_human",
+      requiresApproval: false,
+      summary: "Operator takeover requested",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      ...overrides,
+    };
+  }
+
+  test("validates the shared input contract (sessionId + bounded reason)", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserRequestTakeoverTool(api, { inlineWaitMs: 1 });
+    for (const input of [
+      {},
+      { sessionId: "" },
+      { sessionId: "../etc" },
+      { sessionId: "s1", reason: "x".repeat(241) },
+      { sessionId: "s1", reason: "bad\u0000reason" },
+      { sessionId: "s1", unknown: true },
+    ]) {
+      await expect(tool.execute(input)).rejects.toThrow();
+    }
+    expect(api.calls).toEqual([]);
+  });
+
+  test("forwards sessionId and reason and answers the structured waiting result", async () => {
+    const api = new MockBrowserApi();
+    api.operationWaitQueue.push(takeoverSnapshot());
+    // Budget long enough for at least one poll slice; the mock repeats the
+    // still-active snapshot until the budget elapses -> still_waiting.
+    const tool = new BrowserRequestTakeoverTool(api, { inlineWaitMs: 30 });
+    const result = (await tool.execute({
+      sessionId: "sess-1",
+      reason: "please solve the captcha",
+    })) as Record<string, unknown>;
+    expect(api.calls[0]).toEqual({
+      method: "browserRequestTakeover",
+      args: ["sess-1", "please solve the captcha"],
+    });
+    expect(result.status).toBe("waiting_human");
+    expect(result.operationId).toBe(OPERATION_ID);
+    expect(result.sessionId).toBe("sess-1");
+    expect(typeof result.expiresAt).toBe("string");
+    expect(result.hint).toContain("wait_for_operation");
+  });
+
+  test("an operator release inside the inline window claims once and answers the value-free released result", async () => {
+    const api = new MockBrowserApi();
+    api.operationWaitQueue.push(takeoverSnapshot({ status: "ready" }));
+    api.operationClaimResult = {
+      operationId: OPERATION_ID,
+      kind: "browser.takeover",
+      sessionId: "sess-1",
+      releasedBy: "operator:ann",
+      releasedAt: new Date().toISOString(),
+    } as OperationClaimResult;
+    const tool = new BrowserRequestTakeoverTool(api, { inlineWaitMs: 1000 });
+    const result = (await tool.execute({ sessionId: "sess-1" })) as Record<string, unknown>;
+    expect(result.released).toBe(true);
+    expect(result.sessionId).toBe("sess-1");
+    expect(result.hint).toContain("browser_snapshot");
+    // Value-free: no releasedBy/releasedAt ride the tool answer.
+    expect(Object.keys(result).sort()).toEqual(["hint", "released", "sessionId"]);
+  });
+
+  test("a terminal snapshot inside the window answers the structured terminal error", async () => {
+    const api = new MockBrowserApi();
+    api.operationWaitQueue.push(
+      takeoverSnapshot({
+        status: "expired",
+        decidedAt: new Date().toISOString(),
+        errorCode: "operation_expired",
+      }),
+    );
+    const tool = new BrowserRequestTakeoverTool(api, { inlineWaitMs: 1000 });
+    const result = (await tool.execute({ sessionId: "sess-1" })) as Record<string, unknown>;
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("operation_terminal");
+    // The browser.takeover branch: the operator already released, so the
+    // message directs the agent to browser_snapshot instead of a retry.
+    expect(result.message).toContain("operator already released control");
+    expect(result.message).toContain("browser_snapshot");
+  });
+
+  test("the registered continuation sanitizes the claim for wait_for_operation", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserRequestTakeoverTool(api, { inlineWaitMs: 1 });
+    expect(tool.continuation.kind).toBe("browser.takeover");
+    const afterClaim = tool.continuation.afterClaim;
+    expect(afterClaim).toBeDefined();
+    const result = (await afterClaim?.({
+      operationId: OPERATION_ID,
+      claim: {
+        operationId: OPERATION_ID,
+        kind: "browser.takeover",
+        sessionId: "sess-1",
+        releasedBy: "operator:ann",
+        releasedAt: new Date().toISOString(),
+      } as OperationClaimResult,
+    })) as Record<string, unknown>;
+    expect(result).toEqual({
+      sessionId: "sess-1",
+      released: true,
+      hint: "Operator released control. Call browser_snapshot to observe the current page state.",
+    });
+  });
+
+  test("a malformed claim result fails closed", async () => {
+    const api = new MockBrowserApi();
+    api.operationWaitQueue.push(takeoverSnapshot({ status: "ready" }));
+    api.operationClaimResult = {
+      operationId: OPERATION_ID,
+      kind: "browser.takeover",
+      sessionId: 42,
+    } as unknown as OperationClaimResult;
+    const tool = new BrowserRequestTakeoverTool(api, { inlineWaitMs: 1000 });
+    await expect(tool.execute({ sessionId: "sess-1" })).rejects.toThrow("malformed result");
   });
 });

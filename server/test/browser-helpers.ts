@@ -207,6 +207,23 @@ export interface FakeNavigator {
    * error-code mapping tests, e.g. download_failed).
    */
   failDownloadsCode: string | null;
+  /**
+   * HITP Phase 1 PR 3: every takeover-state request body the fake received
+   * ({ sessionId, active }).
+   */
+  takeoverStateBodies: Array<{ sessionId: string; active: boolean }>;
+  /**
+   * HITP Phase 1 PR 3: when set, the takeover-state route answers
+   * 500 {error: <code>} instead of succeeding (claim fail-closed tests).
+   */
+  failTakeoverStateCode: string | null;
+  /**
+   * HITP Phase 1 PR 3: when set, the takeover-state route waits on this
+   * promise before answering (the state change is already recorded). Tests
+   * use it to hold a claim's navigator call in flight while a concurrent
+   * close/cancel/request fires.
+   */
+  takeoverStateGate: Promise<void> | null;
   stop: () => Promise<void>;
 }
 
@@ -251,6 +268,8 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     closeAnswer: null as Record<string, unknown> | null,
     downloadsList: [] as DownloadArtifactDescriptor[],
     failDownloadsCode: null as string | null,
+    failTakeoverStateCode: null as string | null,
+    takeoverStateGate: null as Promise<void> | null,
     artifactStatusOverride: null as number | null,
     artifactStall: false,
     artifactStreamCancelled: false,
@@ -262,6 +281,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
   const closeBodies: Array<Record<string, unknown>> = [];
   const deletedProfiles: string[] = [];
   const gcKeepLists: string[][] = [];
+  const takeoverStateBodies: Array<{ sessionId: string; active: boolean }> = [];
   const sessions = new Set<string>();
   const sessionUrls = new Map<string, string>();
 
@@ -408,7 +428,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         );
       }
       const m =
-        /^\/sessions\/([^/]+)\/(navigate|reload|snapshot|act|fill-secret|screenshot|screenshot-artifact|downloads|close|url)$/.exec(
+        /^\/sessions\/([^/]+)\/(navigate|reload|snapshot|act|fill-secret|screenshot|screenshot-artifact|downloads|close|url|takeover-state)$/.exec(
           url.pathname,
         );
       if (m) {
@@ -590,6 +610,25 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
               ...(state.closeRecording !== null ? { recording: state.closeRecording } : {}),
               ...(state.closeProfileSaved ? { profileSaved: true } : {}),
             });
+          case "takeover-state": {
+            // HITP Phase 1 PR 2/3: the fake records the requested state and
+            // answers the echo shape the real navigator answers.
+            const b = (body ?? {}) as { active?: boolean };
+            takeoverStateBodies.push({ sessionId, active: b.active === true });
+            if (state.failTakeoverStateCode !== null) {
+              return Response.json(
+                { error: state.failTakeoverStateCode, message: "takeover-state refused" },
+                { status: 500 },
+              );
+            }
+            // Test seam: hold the answer while the state change is already
+            // recorded (claim-await race tests).
+            {
+              const gate = state.takeoverStateGate;
+              if (gate !== null) await gate;
+            }
+            return Response.json({ ok: true, active: b.active === true });
+          }
         }
       }
       return Response.json({ error: "not_found" }, { status: 404 });
@@ -687,6 +726,19 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set failDownloadsCode(v: string | null) {
       state.failDownloadsCode = v;
+    },
+    takeoverStateBodies,
+    get failTakeoverStateCode() {
+      return state.failTakeoverStateCode;
+    },
+    set failTakeoverStateCode(v: string | null) {
+      state.failTakeoverStateCode = v;
+    },
+    get takeoverStateGate() {
+      return state.takeoverStateGate;
+    },
+    set takeoverStateGate(v: Promise<void> | null) {
+      state.takeoverStateGate = v;
     },
     get closeRecording() {
       return state.closeRecording;

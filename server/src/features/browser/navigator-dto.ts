@@ -702,6 +702,20 @@ export class NavigatorRevokedAnswerDto extends Validator {
   revoked: number;
 }
 
+/**
+ * HITP Phase 1 PR 2/3: the POST /sessions/:id/takeover-state answer —
+ * `{ ok: true, active }` echoing the applied state. `active: true`
+ * suppresses recording fail-closed (irreversible); `active: false` releases
+ * every held key/button.
+ */
+export class NavigatorTakeoverStateAnswerDto extends Validator {
+  @IsBoolean()
+  ok: boolean;
+
+  @IsBoolean()
+  active: boolean;
+}
+
 export interface NavigatorHealth {
   ok: boolean;
   sessions: number;

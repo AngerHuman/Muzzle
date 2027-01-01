@@ -32,3 +32,4 @@ export {
   type BrowserSession,
   type BrowserSessionStatus,
 } from "./service";
+export { createBrowserTakeoverMaterializer } from "./takeover-materializer";

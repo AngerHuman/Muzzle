@@ -377,6 +377,22 @@ export interface BrowserScreenshotResult {
 }
 
 /**
+ * The `browser.request_takeover` answer (HITP Phase 1 PR 3): the uniform
+ * shape across all four takeover states — the linked browser.takeover
+ * operation id (waiting_human), its current deadline and the session id.
+ * The agent waits on the operation through wait_for_operation; the operator
+ * release transitions it to ready and the claim returns value-free release
+ * metadata.
+ */
+export interface BrowserRequestTakeoverResult {
+  operationId: string;
+  status: "waiting_human";
+  /** ISO deadline of the current takeover state (request TTL or active max). */
+  expiresAt: string;
+  sessionId: string;
+}
+
+/**
  * `browser.download_save` params (navigator file download support). The shape
  * is validated by the tool's @muzzle/validator DTO before TcpApi sees it:
  * sessionId/artifactId wire shapes, and `destPath` absolute, `..`-free and
@@ -632,6 +648,20 @@ export abstract class Api {
     sessionId: string,
     signal?: AbortSignal,
   ): Promise<BrowserScreenshotResult>;
+
+  /**
+   * `browser.request_takeover` (HITP Phase 1 PR 3): ask a human operator to
+   * take over the session. Returns the linked waiting_human operation the
+   * agent waits on through wait_for_operation; duplicate calls while a
+   * takeover is requested/active return the SAME operation. Requires the
+   * operations.v1 capability — an older Hub fails with a clear
+   * hub_upgrade_required.
+   */
+  abstract browserRequestTakeover(
+    sessionId: string,
+    reason?: string,
+    signal?: AbortSignal,
+  ): Promise<BrowserRequestTakeoverResult>;
 
   /**
    * `browser.downloads`: the session's recent file-download descriptors

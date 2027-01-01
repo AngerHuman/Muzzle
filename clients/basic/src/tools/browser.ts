@@ -2,7 +2,7 @@
  * Browser tools — the MCP face of the action-only `browser.*` ops plane
  * (`docs/design/navigator.md`).
  *
- * Twelve tools: eleven wrap the eleven Hub ops one-to-one, and
+ * Thirteen tools: twelve wrap the twelve Hub ops one-to-one, and
  * `browser_download_save` is client-local (no Hub op — the downloaded bytes
  * move over the direct :9444 media path, never through the Hub). The Hub owns
  * the session lifecycle, target URL shape (HTTPS scheme) and the secret
@@ -36,6 +36,7 @@ import {
   BrowserOpenProfileFieldsDto,
   BrowserProfileNameFieldsDto,
   BrowserReloadFieldsDto,
+  BrowserRequestTakeoverFieldsDto,
   BrowserSnapshotFieldsDto,
   type BrowserSnapshotMode,
   MAX_DRAG_STEPS,
@@ -71,6 +72,7 @@ import type {
   BrowserDragEndpoint,
   BrowserOpenResult,
   BrowserProfilesListResult,
+  BrowserRequestTakeoverResult,
   BrowserScreenshotResult,
   BrowserSnapshotResult,
 } from "../api";
@@ -90,6 +92,7 @@ import {
   type OperationContinuationRegistry,
   operationConsumedResult,
   operationTerminalResult,
+  readBrowserTakeoverClaim,
   readSecretBrowserClaim,
   waitInlineForOperation,
 } from "./operations";
@@ -351,6 +354,28 @@ export class FillSecretDto extends SessionIdDto {
 }
 
 /**
+ * `browser_request_takeover` input (HITP Phase 1 PR 3): the SHARED
+ * browser.request_takeover contract
+ * (@muzzle/protocol/browser-dto BrowserRequestTakeoverFieldsDto — the
+ * optional trimmed `reason`, at most 240 chars, no control characters) plus
+ * this surface's sessionId, so the client tool and the Hub's op params
+ * cannot drift. STRICT options: unknown keys are rejected, not stripped.
+ */
+@JsonSchema({
+  fields: {
+    sessionId: { description: "Session id from browser_open" },
+  },
+  note: "Strict DTO over the shared BrowserRequestTakeoverFieldsDto: unknown keys and malformed sessionId/reason are rejected. Duplicate calls while a takeover is requested or active return the SAME operation (the Hub's in-memory state is the primary idempotency layer).",
+})
+export class BrowserRequestTakeoverInputDto extends BrowserRequestTakeoverFieldsDto {
+  @Matches(SESSION_ID_RE, SESSION_ID_MESSAGE)
+  @IsString(SESSION_ID_MESSAGE)
+  sessionId: string;
+
+  static override readonly validateOptions: CompileOptions = BROWSER_VALIDATE_OPTIONS;
+}
+
+/**
  * `browser_download_save` input (navigator file download support):
  * sessionId + artifactId wire shapes, and `destPath` — absolute and
  * `..`-free via the shared `isAbsolutePath` predicate (@muzzle/validator),
@@ -492,12 +517,12 @@ function withInlineScreenshotContent(result: Record<string, unknown>): unknown {
   };
 }
 
-// --- the twelve tools -------------------------------------------------------
+// --- the thirteen tools -----------------------------------------------------
 
 /**
  * The shared browser-tool skeleton (CR16-02): DTO validate -> throw the
  * first issue -> run(validated, signal). Centralizing the validate/throw
- * pair keeps the error wording identical across all twelve tools (the first
+ * pair keeps the error wording identical across all thirteen tools (the first
  * issue's message, falling back to "Invalid input."). The DTO is passed as
  * a class — never an unbound validate reference (AGENTS.md) — and
  * validateOrThrow keeps `this` bound.
@@ -1049,6 +1074,117 @@ export class BrowserFillSecretTool extends BrowserTool<FillSecretDto, unknown> {
 }
 
 /**
+ * `browser_request_takeover` (HITP Phase 1 PR 3) — ask a human operator to
+ * take exclusive control of the session (e.g. to solve a CAPTCHA, MFA or
+ * other challenge the agent cannot complete itself). The Hub creates a
+ * `browser.takeover` operation (waiting_human, requires_approval = 0) and
+ * answers its id; the agent waits through wait_for_operation. While the
+ * operator holds the lease, every other browser_* call on the session fails
+ * with takeover_active (browser_close still works and cancels the
+ * takeover). When the operator releases control, the operation becomes
+ * ready and the claim returns VALUE-FREE release metadata — then
+ * browser_snapshot observes the current page state.
+ *
+ * Duplicate calls while a takeover is requested or active return the SAME
+ * operation (the Hub's synchronous in-memory state check is the primary
+ * idempotency layer). If the operator already holds the session without a
+ * linked operation (operator-initiated takeover), the request attaches a
+ * new operation to the existing lease instead of minting a second one.
+ *
+ * Like browser_fill_secret, the tool waits briefly inline for the operator
+ * (default ~5 s); when no release arrives in that window it returns the
+ * structured waiting_human answer and the agent polls wait_for_operation.
+ */
+export class BrowserRequestTakeoverTool extends BrowserTool<
+  BrowserRequestTakeoverInputDto,
+  unknown
+> {
+  name = "browser_request_takeover";
+  override readonly annotations = {
+    title: "Request operator takeover",
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  } as const;
+  description =
+    "Ask a human operator to take over this browser session (e.g. to solve a CAPTCHA or MFA challenge you cannot complete yourself). " +
+    'Returns {operationId, status: "waiting_human", expiresAt, sessionId} — wait for the operator with wait_for_operation(operationId). ' +
+    "While the operator holds control, other browser_* calls on this session fail with takeover_active (browser_close still works and ends the takeover). " +
+    "When the operator releases control, wait_for_operation claims the operation and returns a value-free released result — then call browser_snapshot to observe the current page state. " +
+    "Duplicate calls while a takeover is pending or active return the same operation.";
+  inputSchema = BrowserRequestTakeoverInputDto.toJsonSchema();
+  protected readonly inputDto = BrowserRequestTakeoverInputDto;
+
+  /** The inline operator-wait budget (default ~5 s; test seam overrides it). */
+  private readonly inlineWaitMs: number;
+
+  constructor(api: Api, options: InlineWaitOptions = {}) {
+    super(api);
+    this.inlineWaitMs = options.inlineWaitMs ?? INLINE_APPROVAL_WAIT_MS;
+  }
+
+  /**
+   * The VALUE-FREE released answer shared by the inline claim path and the
+   * wait_for_operation continuation: the session id plus a safe hint — never
+   * input, pixels or page content.
+   */
+  private releasedResult(claim: Parameters<typeof readBrowserTakeoverClaim>[0]): unknown {
+    const parsed = readBrowserTakeoverClaim(claim);
+    return {
+      sessionId: parsed.sessionId,
+      released: true,
+      hint: "Operator released control. Call browser_snapshot to observe the current page state.",
+    };
+  }
+
+  /**
+   * The `browser.takeover` continuation registered in the
+   * OperationContinuationRegistry: wait_for_operation's ready path claims
+   * the operation and this adapter hands back the value-free released
+   * result with the browser_snapshot hint.
+   */
+  readonly continuation: OperationContinuation = {
+    kind: "browser.takeover",
+    afterClaim: (ctx) => this.releasedResult(ctx.claim),
+  };
+
+  protected async run(
+    { sessionId, reason }: BrowserRequestTakeoverInputDto,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const result: BrowserRequestTakeoverResult = await this.api.browserRequestTakeover(
+      sessionId,
+      reason,
+      signal,
+    );
+    // Short abortable inline wait over operations.wait slices (same pattern
+    // as browser_fill_secret): an operator who releases inside the window
+    // continues seamlessly through the one-shot claim; otherwise the
+    // structured waiting_human answer returns and the agent polls
+    // wait_for_operation with the operationId.
+    const waited = await waitInlineForOperation(this.api, result.operationId, {
+      totalMs: this.inlineWaitMs,
+      signal,
+    });
+    if (waited.outcome === "still_waiting") {
+      return {
+        status: "waiting_human",
+        operationId: result.operationId,
+        expiresAt: result.expiresAt,
+        sessionId: result.sessionId,
+        hint: "Call wait_for_operation with the same operationId to keep waiting for the operator.",
+      };
+    }
+    if (waited.outcome === "consumed") return operationConsumedResult(waited.snapshot);
+    if (waited.outcome === "terminal") return operationTerminalResult(waited.snapshot);
+    const claimed = await claimOperationOnce(this.api, result.operationId, signal);
+    if (claimed.outcome === "error") return claimed.result;
+    return this.releasedResult(claimed.claim);
+  }
+}
+
+/**
  * `browser_screenshot` — a screenshot of the current page as a native MCP
  * `image` content block (not JSON text). This client advertises
  * `browser_direct_media_v1` in HELLO, so the Hub answers a metadata-only
@@ -1306,7 +1442,7 @@ export class BrowserProfileDeleteTool extends BrowserTool<
   }
 }
 
-/** All twelve browser tools, in wire order (browser_download_save is client-local). */
+/** All thirteen browser tools, in wire order (browser_download_save is client-local). */
 export const BROWSER_TOOLS = [
   BrowserOpenTool,
   BrowserNavigateTool,
@@ -1314,6 +1450,7 @@ export const BROWSER_TOOLS = [
   BrowserSnapshotTool,
   BrowserActTool,
   BrowserFillSecretTool,
+  BrowserRequestTakeoverTool,
   BrowserScreenshotTool,
   BrowserDownloadsTool,
   BrowserDownloadSaveTool,
@@ -1324,13 +1461,14 @@ export const BROWSER_TOOLS = [
 
 /**
  * The real tool registration loop of the MCP client (src/index.ts): instantiate
- * the twelve tools from the BROWSER_TOOLS catalog so the listed set cannot
+ * the thirteen tools from the BROWSER_TOOLS catalog so the listed set cannot
  * drift from the tool definitions, and register the approval-gated fill
- * tool's continuation so wait_for_operation claims a ready secret.browser
- * operation through it. Extracted here (CR16-02) so the loop itself is
- * unit-testable — the entry script cannot be imported. Fail-closed listing:
- * the tools are always present; a Hub without the browser.* capabilities
- * rejects the calls locally.
+ * tool's and the takeover tool's continuations so wait_for_operation claims
+ * a ready secret.browser / browser.takeover operation through them.
+ * Extracted here (CR16-02) so the loop itself is unit-testable — the entry
+ * script cannot be imported. Fail-closed listing: the tools are always
+ * present; a Hub without the browser.* capabilities rejects the calls
+ * locally.
  */
 export function registerBrowserTools(
   api: Api,
@@ -1338,7 +1476,7 @@ export function registerBrowserTools(
 ): BrowserTool<unknown, unknown>[] {
   const tools = BROWSER_TOOLS.map((ToolClass) => new ToolClass(api));
   for (const tool of tools) {
-    if (tool instanceof BrowserFillSecretTool) {
+    if (tool instanceof BrowserFillSecretTool || tool instanceof BrowserRequestTakeoverTool) {
       continuations.register(tool.continuation);
     }
   }

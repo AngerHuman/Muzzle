@@ -7,7 +7,11 @@ import { StaticCapabilityPolicyEvaluator } from "../src/features/approvals";
 import { createBrowserFillMaterializer } from "../src/features/browser/fill-approvals";
 import { NavigatorError } from "../src/features/browser/navigator-client";
 import { createBrowserOpsHandler } from "../src/features/browser/ops";
-import type { BrowserService, BrowserSession } from "../src/features/browser/service";
+import {
+  type BrowserService,
+  type BrowserSession,
+  freshBrowserTakeoverState,
+} from "../src/features/browser/service";
 import {
   createOperation,
   decideOperation,
@@ -90,6 +94,7 @@ interface FakeServiceState {
 function makeFakeService(state: FakeServiceState): BrowserService {
   const session = {
     sessionId: SESSION_ID,
+    takeover: freshBrowserTakeoverState(),
     get grantExpiresAt() {
       return state.grantExpiresAt;
     },

@@ -11,8 +11,9 @@ import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import type { ServerConfig } from "../../core/config";
 import type { OpsPeer } from "../../core/ops";
+import { OperationsError } from "../operations";
 import { createBrowserOpsHandler } from "./ops";
-import type { BrowserService } from "./service";
+import { type BrowserService, freshBrowserTakeoverState } from "./service";
 
 const EXCLAVE_ID = "ex_ops-browser-1";
 const SESSION_ID = "bs_ops-browser-1";
@@ -44,6 +45,8 @@ function makeService(calls: NavigatorCall[]): BrowserService {
     sessionId: SESSION_ID,
     grantExpiresAt: Date.now() + 60_000,
     status: "active",
+    // HITP PR 3: the session gate reads the takeover status.
+    takeover: freshBrowserTakeoverState(),
   };
   const navigator = {
     snapshot: async (...args: unknown[]) => {
@@ -554,5 +557,200 @@ describe("browser.open egress identity params (0.9.18)", () => {
       expect(frame.code).toBe("bad_request");
     }
     expect(openCalls).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HITP Phase 1 PR 3: the browser.request_takeover handler and the
+// takeover_active session gate (handler level, stubbed service).
+// ---------------------------------------------------------------------------
+
+describe("browser.request_takeover handler and the takeover_active gate (HITP PR 3)", () => {
+  const TAKEOVER_SESSION = "bs_takeover-1";
+
+  interface TakeoverFake {
+    handler: ReturnType<typeof createBrowserOpsHandler>;
+    session: {
+      sessionId: string;
+      grantExpiresAt: number;
+      status: string;
+      takeover: ReturnType<typeof freshBrowserTakeoverState>;
+    };
+    requestCalls: Array<{ reason?: string; idempotencyKey: string | null }>;
+    closeCalls: string[];
+    requestError: Error | null;
+  }
+
+  function makeTakeoverFake(): TakeoverFake {
+    const session = {
+      sessionId: TAKEOVER_SESSION,
+      grantExpiresAt: Date.now() + 60_000,
+      status: "active",
+      takeover: freshBrowserTakeoverState(),
+    };
+    const fake = {
+      session,
+      requestCalls: [] as Array<{ reason?: string; idempotencyKey: string | null }>,
+      closeCalls: [] as string[],
+      requestError: null as Error | null,
+      handler: null as unknown as ReturnType<typeof createBrowserOpsHandler>,
+    };
+    const service = {
+      ready: () => ({ ok: true }),
+      getForCaller: (sessionId: string, exclaveId: string) =>
+        sessionId === TAKEOVER_SESSION && exclaveId === EXCLAVE_ID ? session : null,
+      touch: () => {},
+      markTerminated: () => {},
+      close: async (sessionId: string) => {
+        fake.closeCalls.push(sessionId);
+        return { recording: null, profileSaved: false };
+      },
+      requestTakeover: (
+        _session: unknown,
+        opts: { reason?: string; idempotencyKey?: string | null },
+      ) => {
+        fake.requestCalls.push({
+          reason: opts.reason,
+          idempotencyKey: opts.idempotencyKey ?? null,
+        });
+        if (fake.requestError !== null) throw fake.requestError;
+        return {
+          operationId: `op_${"a".repeat(48)}`,
+          status: "waiting_human",
+          expiresAt: new Date(Date.now() + 300_000).toISOString(),
+          sessionId: TAKEOVER_SESSION,
+        };
+      },
+      navigator: {
+        snapshot: async () => ({
+          ok: true,
+          snapshot: '- button "Save" [ref=e5]',
+          challenge: { detected: false, kind: null },
+        }),
+      },
+    } as unknown as BrowserService;
+    fake.handler = createBrowserOpsHandler(
+      null as unknown as Database,
+      null as unknown as ServerConfig,
+      service,
+    );
+    return fake;
+  }
+
+  function makeCapablePeer(capabilities: readonly string[] = ["operations.v1"]): FakePeer {
+    // The capability list rides the HELLO; the frame sink is shared by
+    // reference with the base peer.
+    return { ...makePeer(), helloCapabilities: capabilities };
+  }
+
+  test("answers approval_required_upgrade_client without the operations.v1 capability", async () => {
+    const fake = makeTakeoverFake();
+    const peer = makeCapablePeer([]);
+    await call(fake.handler, peer, "browser.request_takeover", { sessionId: TAKEOVER_SESSION });
+    const frame = lastFrame(peer);
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("approval_required_upgrade_client");
+    expect(fake.requestCalls).toEqual([]);
+  });
+
+  test("creates the takeover request and answers the uniform waiting_human shape", async () => {
+    const fake = makeTakeoverFake();
+    const peer = makeCapablePeer();
+    await call(fake.handler, peer, "browser.request_takeover", {
+      sessionId: TAKEOVER_SESSION,
+      reason: "please solve the captcha",
+    });
+    const frame = lastFrame(peer);
+    expect(frame.type).toBe("ok");
+    const result = frame.result as Record<string, unknown>;
+    expect(result.status).toBe("waiting_human");
+    expect(result.operationId).toMatch(/^op_[0-9a-f]{48}$/);
+    expect(result.sessionId).toBe(TAKEOVER_SESSION);
+    expect(typeof result.expiresAt).toBe("string");
+    expect(fake.requestCalls).toEqual([
+      { reason: "please solve the captcha", idempotencyKey: null },
+    ]);
+  });
+
+  test("rejects malformed params with bad_request before any service call", async () => {
+    const fake = makeTakeoverFake();
+    const peer = makeCapablePeer();
+    for (const params of [
+      {},
+      { sessionId: "" },
+      { sessionId: "../etc" },
+      { sessionId: TAKEOVER_SESSION, reason: "x".repeat(241) },
+      { sessionId: TAKEOVER_SESSION, reason: "bad\u0000reason" },
+      { sessionId: TAKEOVER_SESSION, unknown: true },
+    ]) {
+      await call(fake.handler, peer, "browser.request_takeover", params);
+      const frame = lastFrame(peer);
+      expect(frame.type).toBe("err");
+      expect(frame.code).toBe("bad_request");
+    }
+    expect(fake.requestCalls).toEqual([]);
+  });
+
+  test("answers session_not_found for an unknown session", async () => {
+    const fake = makeTakeoverFake();
+    const peer = makeCapablePeer();
+    await call(fake.handler, peer, "browser.request_takeover", { sessionId: "bs_missing" });
+    const frame = lastFrame(peer);
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("session_not_found");
+  });
+
+  test("maps an OperationsError from the service through the shared operation-error map", async () => {
+    const fake = makeTakeoverFake();
+    fake.requestError = new OperationsError(
+      "bad_request",
+      "Idempotency key reused with different params.",
+      { reason: "idempotency_mismatch" },
+    );
+    const peer = makeCapablePeer();
+    await call(fake.handler, peer, "browser.request_takeover", { sessionId: TAKEOVER_SESSION });
+    const frame = lastFrame(peer);
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("bad_request");
+    expect((frame.details as Record<string, unknown>).reason).toBe("idempotency_mismatch");
+  });
+
+  test("the takeover_active gate rejects non-close session ops while a takeover exists", async () => {
+    const fake = makeTakeoverFake();
+    fake.session.takeover.status = "requested";
+    fake.session.takeover.operationId = `op_${"a".repeat(48)}`;
+    for (const method of ["browser.snapshot", "browser.navigate", "browser.act"]) {
+      const peer = makeCapablePeer();
+      await call(fake.handler, peer, method, {
+        sessionId: TAKEOVER_SESSION,
+        ...(method === "browser.navigate" ? { url: "https://example.com/" } : {}),
+        ...(method === "browser.act" ? { action: "click", ref: "e1" } : {}),
+      });
+      const frame = lastFrame(peer);
+      expect(frame.type).toBe("err");
+      expect(frame.code).toBe("takeover_active");
+    }
+  });
+
+  test("browser.request_takeover is exempt from the takeover_active gate", async () => {
+    const fake = makeTakeoverFake();
+    fake.session.takeover.status = "active";
+    fake.session.takeover.operationId = `op_${"a".repeat(48)}`;
+    const peer = makeCapablePeer();
+    await call(fake.handler, peer, "browser.request_takeover", { sessionId: TAKEOVER_SESSION });
+    const frame = lastFrame(peer);
+    expect(frame.type).toBe("ok");
+    expect(fake.requestCalls.length).toBe(1);
+  });
+
+  test("browser.close stays allowed during a takeover", async () => {
+    const fake = makeTakeoverFake();
+    fake.session.takeover.status = "active";
+    fake.session.takeover.leaseId = `lse_${"0".repeat(32)}`;
+    const peer = makeCapablePeer();
+    await call(fake.handler, peer, "browser.close", { sessionId: TAKEOVER_SESSION });
+    const frame = lastFrame(peer);
+    expect(frame.type).toBe("ok");
+    expect(fake.closeCalls).toEqual([TAKEOVER_SESSION]);
   });
 });

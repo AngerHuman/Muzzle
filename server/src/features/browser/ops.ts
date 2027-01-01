@@ -64,7 +64,12 @@ import {
   type NavigatorNavigateResult,
   type NavigatorScreenshotOmittedReason,
 } from "./navigator-client";
-import { ArtifactObservation, BrowserAuditPolicy, BrowserResultObservation } from "./ops-audit";
+import {
+  ArtifactObservation,
+  BrowserAuditPolicy,
+  BrowserResultObservation,
+  TakeoverRequestObservation,
+} from "./ops-audit";
 import {
   ActParamsDto,
   FillSecretParamsDto,
@@ -72,6 +77,7 @@ import {
   OpenParamsDto,
   ProfilesListParamsDto,
   ReloadParamsDto,
+  RequestTakeoverParamsDto,
   SessionParamsDto,
   SnapshotParamsDto,
 } from "./ops-validation";
@@ -202,6 +208,7 @@ function requireSession(
   conn: OpsPeer,
   opId: number,
   sessionId: string,
+  opts: { allowDuringTakeover?: boolean } = {},
 ): SessionGate {
   const session = service.getForCaller(sessionId, conn.identity.exclaveId, conn.sessionId ?? "");
   if (!session) {
@@ -215,6 +222,13 @@ function requireSession(
   }
   if (session.status !== "active") {
     return { ok: false, outcome: sendErr(conn, opId, "session_terminated") };
+  }
+  // HITP Phase 1 PR 3: while an operator holds (or is being asked to hold)
+  // the session, every session-scoped agent op answers takeover_active.
+  // browser.close never calls requireSession (it always succeeds) and
+  // browser.request_takeover passes allowDuringTakeover — both exempt.
+  if (opts.allowDuringTakeover !== true && session.takeover.status !== "none") {
+    return { ok: false, outcome: sendErr(conn, opId, "takeover_active") };
   }
   return { ok: true, session };
 }
@@ -1121,6 +1135,61 @@ function buildMethods(
         return sendOk(ctx.conn, ctx.opId, { downloads: result.downloads });
       } catch (error) {
         return failOp(ctx, gate.session, error);
+      }
+    },
+
+    "browser.request_takeover": async (_db, ctx) => {
+      // HITP Phase 1 PR 3: the agent-facing operator-takeover request.
+      const params = RequestTakeoverParamsDto.validate(ctx.params);
+      if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
+      // Old-client check (matching browser.fill_secret): without
+      // operations.v1 the client can neither wait nor claim, so the request
+      // fails closed instead of creating an operation nobody can finish.
+      if (ctx.conn.helloCapabilities?.includes(OPERATIONS_CAPABILITY) !== true) {
+        return sendErr(ctx.conn, ctx.opId, "approval_required_upgrade_client", {
+          reason: "operations_capability_missing",
+        });
+      }
+      // Exempt from the takeover_active gate while still enforcing session
+      // existence, caller ownership, active status and the grant bound.
+      const gate = requireSession(service, ctx.conn, ctx.opId, params.value.sessionId, {
+        allowDuringTakeover: true,
+      });
+      if (!gate.ok) return gate.outcome;
+      // The optional caller idempotency key (hub-internal payload, same
+      // reader as browser.fill_secret) dedupes a transport retry through
+      // the operations plane's own matrix; the primary idempotency layer is
+      // the service's synchronous in-memory state check.
+      let idempotencyKey: string | null = null;
+      try {
+        idempotencyKey = readOpIdempotencyKey(ctx.payload);
+      } catch (error) {
+        if (error instanceof OpsIdempotencyKeyError) {
+          return sendErr(ctx.conn, ctx.opId, "bad_request", {
+            reason: "idempotencyKey",
+            maxLength: OPERATION_LIMITS.maxIdempotencyKeyLength,
+          });
+        }
+        throw error;
+      }
+      try {
+        const result = service.requestTakeover(gate.session, {
+          ...(params.value.reason !== undefined ? { reason: params.value.reason } : {}),
+          idempotencyKey,
+        });
+        const outcome = sendOk(ctx.conn, ctx.opId, result);
+        // Metadata-only audit observation: the operation id rides the audit
+        // row through the observation, never the raw payload.
+        outcome.audit = new TakeoverRequestObservation(result.operationId);
+        return outcome;
+      } catch (error) {
+        if (error instanceof OperationsError) {
+          return sendErr(ctx.conn, ctx.opId, mapOperationErrorCode(error.code), {
+            reason: error.message,
+            ...(error.details ?? {}),
+          });
+        }
+        return sendServiceError(ctx.conn, ctx.opId, error);
       }
     },
 

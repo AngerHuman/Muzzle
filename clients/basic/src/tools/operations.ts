@@ -1,6 +1,7 @@
 import { BROWSER_CHALLENGE_KINDS, BROWSER_FILL_STATUSES } from "@muzzle/protocol/browser-dto";
 import { isRecord } from "@muzzle/protocol/guards";
 import {
+  type BrowserTakeoverClaimResult,
   OPERATION_LIMITS,
   type OperationClaimResult,
   type OperationSnapshot,
@@ -303,6 +304,14 @@ function waitingResult(snapshot: OperationSnapshot): WaitingOperationResult {
  */
 function terminalMessage(snapshot: OperationSnapshot): string {
   if (snapshot.status === "expired") {
+    // HITP Phase 1 PR 3: a browser.takeover row that was already DECIDED
+    // (the operator released control, transitioning the row to ready) and
+    // then expired lost the 60 s claim window. The session is NOT wedged —
+    // the takeover already ended — so the message directs the agent to
+    // observe the page directly instead of retrying the original request.
+    if (snapshot.kind === "browser.takeover" && snapshot.decidedAt !== undefined) {
+      return `Operation ${snapshot.operationId} expired before it was claimed — the operator already released control, but the 60 s claim window elapsed. Call browser_snapshot to observe the current page state.`;
+    }
     return snapshot.decidedAt !== undefined
       ? `Operation ${snapshot.operationId} expired before it was claimed — the 60 s claim window after approval elapsed; no grant or value was minted. Retry the original request to create a fresh operation.`
       : `Operation ${snapshot.operationId} expired while waiting for a human decision; no grant or value was minted. Retry the original request to create a fresh operation.`;
@@ -690,6 +699,38 @@ export function readSecretBrowserClaim(claim: OperationClaimResult): SecretBrows
     filled: [...new Set<string>(parsed.filled)],
     status: parsed.status,
     ...(parsed.challenge !== undefined ? { challenge: parsed.challenge } : {}),
+  };
+}
+
+/**
+ * The `browser.takeover` claim payload (HITP Phase 1 PR 3): VALUE-FREE
+ * release metadata — the session id plus who/when released control. No
+ * input, pixels or page content can ride it by construction.
+ */
+class BrowserTakeoverClaimDto extends Validator {
+  @IsString()
+  @IsNullable()
+  sessionId: string | null;
+
+  @IsString()
+  @IsNullable()
+  releasedBy: string | null;
+
+  @IsString()
+  @IsNullable()
+  releasedAt: string | null;
+}
+
+/** Reads the `browser.takeover` claim payload (value-free release metadata). */
+export function readBrowserTakeoverClaim(claim: OperationClaimResult): BrowserTakeoverClaimResult {
+  if (claim.kind !== "browser.takeover") throw malformedClaim();
+  const parsed = BrowserTakeoverClaimDto.validateOrThrow(claim, () => malformedClaim());
+  return {
+    operationId: claim.operationId,
+    kind: "browser.takeover",
+    sessionId: parsed.sessionId,
+    releasedBy: parsed.releasedBy,
+    releasedAt: parsed.releasedAt,
   };
 }
 

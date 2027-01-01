@@ -3,6 +3,7 @@ import { isRecord } from "@muzzle/protocol/guards";
 import {
   ACTIVE_OPERATION_STATUSES,
   computeOperationRequestHash,
+  OPERATION_EXPIRED_ERROR_CODE,
   OPERATION_LIMITS,
   OPERATION_STAMPED_ERROR_CODES,
   type OperationSnapshot,
@@ -18,6 +19,7 @@ import {
   denyOperationAtomic,
   expireDueOperations as expireDueOperationsRepo,
   expireOperationIfDue,
+  extendOperationExpiryAtomic,
   findOperationByIdempotency,
   getOperationById,
   getOperationForExclave,
@@ -27,6 +29,7 @@ import {
   retentionCutoffIso,
   revokeActiveOperationsForExclave,
   stampOperationError,
+  transitionOperationStatus,
 } from "./repository";
 import {
   type CreateOperationInput,
@@ -741,6 +744,125 @@ export function decideOperation(
   const updated = getOperationById(deps.db, input.operationId) ?? current;
   emitOperationUpdated(deps, updated);
   return updated;
+}
+
+// --- adapter-facing lifecycle helpers (HITP Phase 1 PR 3) -------------------------------------------
+
+/**
+ * `extendOperationExpiry`: moves a `waiting_human` row's `expires_at` to a
+ * new deadline (epoch ms) through the atomic, NON-REVIVING repository guard
+ * (`status = 'waiting_human' AND expires_at > now`). A terminal row or a row
+ * that already expired is never extended — the claim that requested the
+ * extension re-reads the honest current status instead. On success the
+ * waiters are NOT woken (the operation is still `waiting_human`; a wake
+ * would cause a pointless immediate re-poll) and one `operation.updated`
+ * event is broadcast for admin observers. Returns true when the row was
+ * extended.
+ */
+export function extendOperationExpiry(
+  deps: OperationsServiceDeps,
+  operationId: string,
+  newExpiresAtMs: number,
+): boolean {
+  const existing = getOperationById(deps.db, operationId);
+  if (existing === undefined) return false;
+  // Lazy expiry first: a row past its expires_at answers false with its
+  // honest terminal status instead of being resurrected by the extension.
+  const expired = lazyExpire(deps, existing);
+  if (expired.transitioned) afterLazyExpiry(deps, expired.row);
+  if (expired.row.status !== "waiting_human") return false;
+  const nowIso = new Date(nowMs(deps)).toISOString();
+  const changed = extendOperationExpiryAtomic(
+    deps.db,
+    operationId,
+    new Date(newExpiresAtMs).toISOString(),
+    nowIso,
+  );
+  if (changed !== 1) return false;
+  const updated = getOperationById(deps.db, operationId);
+  if (updated !== undefined) emitOperationUpdated(deps, updated);
+  return true;
+}
+
+/**
+ * `expireOperationNow`: force-expires ONE active row NOW (an adapter-driven
+ * deadline fired, e.g. a takeover idle timeout that lands before the row's
+ * own `expires_at`), stamped with the stable expired error code and guarded
+ * by the active statuses so a concurrent claim/decide wins instead of being
+ * overwritten. The row's decision metadata and expiry are preserved; waiters
+ * wake and one `operation.updated` event is broadcast immediately (before
+ * the 15 s sweeper would reap the row). A terminal or unknown row is left
+ * untouched. Returns true when this call performed the transition.
+ */
+export function expireOperationNow(deps: OperationsServiceDeps, operationId: string): boolean {
+  const existing = getOperationById(deps.db, operationId);
+  if (existing === undefined || !isActiveStatus(existing.status)) return false;
+  const nowIso = new Date(nowMs(deps)).toISOString();
+  // transitionOperationStatus writes every set column, so the row's current
+  // decision/expiry values are passed through — only the status and the
+  // error stamp change.
+  const changed = transitionOperationStatus(
+    deps.db,
+    operationId,
+    ACTIVE_OPERATION_STATUSES,
+    "expired",
+    {
+      decisionActor: existing.decision_actor,
+      decisionNote: existing.decision_note,
+      decidedAt: existing.decided_at,
+      expiresAt: existing.expires_at,
+      errorCode: OPERATION_EXPIRED_ERROR_CODE,
+      errorMessage: "Operation expired before it completed.",
+    },
+    nowIso,
+  );
+  if (changed !== 1) return false;
+  deps.hub.notify(operationId);
+  const updated = getOperationById(deps.db, operationId);
+  if (updated !== undefined) emitOperationUpdated(deps, updated);
+  return true;
+}
+
+/**
+ * `failOperation`: transitions one ACTIVE row to `failed` with a stamped
+ * error code/message (an adapter-driven failure, e.g. the navigator becoming
+ * unavailable mid-takeover), guarded by the expected active statuses so a
+ * concurrent claim/decide wins instead of being overwritten. Waiters wake
+ * and one `operation.updated` event is broadcast. Returns true when this
+ * call performed the transition.
+ */
+export function failOperation(
+  deps: OperationsServiceDeps,
+  operationId: string,
+  errorCode: string,
+  errorMessage: string,
+): boolean {
+  const existing = getOperationById(deps.db, operationId);
+  if (existing === undefined) return false;
+  const nowIso = new Date(nowMs(deps)).toISOString();
+  // transitionOperationStatus writes every set column, so the row's current
+  // decision/expiry values are passed through — only the status and the
+  // error stamp change.
+  const changed = transitionOperationStatus(
+    deps.db,
+    operationId,
+    ACTIVE_OPERATION_STATUSES,
+    "failed",
+    {
+      decisionActor: existing.decision_actor,
+      decisionNote: existing.decision_note,
+      decidedAt: existing.decided_at,
+      expiresAt: existing.expires_at,
+      errorCode,
+      errorMessage,
+    },
+    nowIso,
+  );
+  if (changed !== 1) return false;
+  deps.hub.notify(operationId);
+  const updated = getOperationById(deps.db, operationId);
+  if (updated !== undefined) emitOperationUpdated(deps, updated);
+  return true;
 }
 
 // --- cascades (revocation, expiry sweep, retention) ------------------------------------------

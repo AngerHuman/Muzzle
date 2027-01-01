@@ -10,6 +10,7 @@ import {
   OperationContinuationRegistry,
   operationConsumedResult,
   operationTerminalResult,
+  readBrowserTakeoverClaim,
   readSecretInjectClaim,
   readSecretPlainClaim,
   readSudoExecClaim,
@@ -910,5 +911,79 @@ describe("cancel_operation", () => {
     const tool = new CancelOperationTool(fake.api);
     await expect(tool.execute({ operationId: "bad" })).rejects.toThrow();
     expect(fake.cancelCalls).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HITP Phase 1 PR 3 — the browser.takeover claim reader and the terminal
+// message branch: the operator released control (row decided -> ready) but
+// the 60 s claim window elapsed, so the agent is directed to observe the
+// page directly instead of retrying the takeover request.
+// ---------------------------------------------------------------------------
+
+describe("browser.takeover claim reader and terminal message (HITP PR 3)", () => {
+  test("readBrowserTakeoverClaim validates the value-free release metadata", () => {
+    const claim = readBrowserTakeoverClaim({
+      operationId: OPERATION_ID,
+      kind: "browser.takeover",
+      sessionId: "sess-1",
+      releasedBy: "operator:ann",
+      releasedAt: "2026-01-01T00:01:00.000Z",
+    } as never);
+    expect(claim).toEqual({
+      operationId: OPERATION_ID,
+      kind: "browser.takeover",
+      sessionId: "sess-1",
+      releasedBy: "operator:ann",
+      releasedAt: "2026-01-01T00:01:00.000Z",
+    });
+  });
+
+  test("readBrowserTakeoverClaim fails closed on a wrong kind or malformed payload", () => {
+    // Wrong kind.
+    expect(() =>
+      readBrowserTakeoverClaim({ operationId: OPERATION_ID, kind: "sudo.exec" } as never),
+    ).toThrow("malformed result");
+    // Malformed payload (sessionId not a string).
+    expect(() =>
+      readBrowserTakeoverClaim({
+        operationId: OPERATION_ID,
+        kind: "browser.takeover",
+        sessionId: 42,
+      } as never),
+    ).toThrow("malformed result");
+  });
+
+  test("an expired takeover row that was already decided directs the agent to browser_snapshot", () => {
+    const result = operationTerminalResult(
+      snapshot({
+        kind: "browser.takeover",
+        status: "expired",
+        decidedAt: "2026-01-01T00:01:00.000Z",
+        errorCode: "operation_expired",
+      }),
+    );
+    expect(result.status).toBe("error");
+    expect(result.code).toBe("operation_terminal");
+    expect(result.message).toContain("operator already released control");
+    expect(result.message).toContain("browser_snapshot");
+    // The generic approval-window wording must NOT appear.
+    expect(result.message).not.toContain("claim window after approval elapsed; no grant");
+  });
+
+  test("an expired takeover row never decided keeps the generic wait-window message", () => {
+    const result = operationTerminalResult(
+      snapshot({ kind: "browser.takeover", status: "expired" }),
+    );
+    expect(result.message).toContain("expired while waiting for a human decision");
+    expect(result.message).not.toContain("browser_snapshot");
+  });
+
+  test("a non-takeover expired row keeps the generic approval-window message", () => {
+    const result = operationTerminalResult(
+      snapshot({ status: "expired", decidedAt: "2026-01-01T00:01:00.000Z" }),
+    );
+    expect(result.message).toContain("60 s claim window after approval elapsed");
+    expect(result.message).not.toContain("browser_snapshot");
   });
 });

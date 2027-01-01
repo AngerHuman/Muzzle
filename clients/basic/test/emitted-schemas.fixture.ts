@@ -1,6 +1,6 @@
 /**
  * Golden snapshot of the current MCP tool schemas: the canonical JSON of
- * all 18 advertised inputSchemas as emitted by Dto.toJsonSchema(). Keys
+ * all 19 advertised inputSchemas as emitted by Dto.toJsonSchema(). Keys
  * are sorted recursively and `required` arrays are sorted (both are sets
  * semantically); catalog.test.ts compares the emitter output against this
  * fixture after the same canonicalization. The browser_act x/y coordinate
@@ -395,6 +395,24 @@ export const BASE_EMITTED_SCHEMAS: Record<string, unknown> = {
         description:
           'Optional wait condition: "load" (default) or "domcontentloaded" (faster on heavy pages — resolves when the HTML is parsed)',
         enum: ["load", "domcontentloaded"],
+        type: "string",
+      },
+    },
+    required: ["sessionId"],
+    type: "object",
+  },
+  browser_request_takeover: {
+    additionalProperties: false,
+    properties: {
+      reason: {
+        description:
+          "Optional human-readable reason for the takeover request (trimmed, at most 240 chars, no control characters)",
+        maxLength: 240,
+        pattern: "^[^\\u0000-\\u001F\\u007F]*$",
+        type: "string",
+      },
+      sessionId: {
+        description: "Session id from browser_open",
         type: "string",
       },
     },
