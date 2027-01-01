@@ -954,3 +954,164 @@ describe("reload route (0.9.19)", () => {
     expect(empty.status).toBe(404);
   });
 });
+
+// ---------------------------------------------------------------------------
+// HITP Phase 1 PR 2: the live-frame / operator-input / takeover-state routes
+// (route registration, auth, method, body validation, unknown session — the
+// session-scoped success shapes are covered in takeover.test.ts)
+// ---------------------------------------------------------------------------
+
+describe("HITP PR 2 routes (live-frame, operator-input, takeover-state)", () => {
+  const ROUTES = ["live-frame", "operator-input", "takeover-state"] as const;
+  const post = (path: string, body: unknown) =>
+    fetch(`${baseUrl}${path}`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  test("the three routes require auth (401)", async () => {
+    for (const route of ROUTES) {
+      const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(res.status).toBe(401);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toBe("unauthorized");
+    }
+  });
+
+  test("the three routes are POST-only (405 on GET)", async () => {
+    for (const route of ROUTES) {
+      const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/${route}`, { headers: auth() });
+      expect(res.status).toBe(405);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toBe("method_not_allowed");
+    }
+  });
+
+  test("a valid body on an unknown session answers 404 unknown_session", async () => {
+    const bodies: Record<(typeof ROUTES)[number], unknown> = {
+      "live-frame": {},
+      "operator-input": { action: "mouse_move", x: 10, y: 20 },
+      "takeover-state": { active: true },
+    };
+    for (const route of ROUTES) {
+      const res = await post(`/sessions/bs_nonexistent/${route}`, bodies[route]);
+      expect(res.status).toBe(404);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toBe("unknown_session");
+    }
+  });
+
+  test("live-frame accepts an empty body and {} (every field is optional)", async () => {
+    // No body at all reads as {} — valid for LiveFrameDto, so the request
+    // reaches the session lookup (404 on the unknown session), not 422.
+    const noBody = await fetch(`${baseUrl}/sessions/bs_nonexistent/live-frame`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+    });
+    expect(noBody.status).toBe(404);
+    for (const body of [
+      {},
+      { quality: 20 },
+      { quality: 85 },
+      { quality: 65, lastSha256: "a".repeat(64) },
+    ]) {
+      const res = await post("/sessions/bs_nonexistent/live-frame", body);
+      expect(res.status).toBe(404);
+    }
+  });
+
+  test("live-frame rejects invalid bodies with 422 bad_request", async () => {
+    for (const body of [
+      { quality: 19 }, // under the min
+      { quality: 86 }, // over the max
+      { quality: 65.5 }, // non-integer
+      { quality: "65" }, // non-number
+      { lastSha256: "A".repeat(64) }, // uppercase hex
+      { lastSha256: "a".repeat(63) }, // wrong length
+      { lastSha256: 123 }, // non-string
+      { bogus: 1 }, // unknown key (STRICT)
+    ]) {
+      const res = await post("/sessions/bs_nonexistent/live-frame", body);
+      expect(res.status).toBe(422);
+      const answer = (await res.json()) as { error: string };
+      expect(answer.error).toBe("bad_request");
+    }
+  });
+
+  test("operator-input accepts every whitelisted action shape (404 on the unknown session)", async () => {
+    const validBodies = [
+      { action: "mouse_move", x: 10, y: 20 },
+      { action: "mouse_down", x: 10, y: 20 },
+      { action: "mouse_down", x: 10, y: 20, button: "right" },
+      { action: "mouse_up", x: 10, y: 20, button: "middle" },
+      { action: "click", x: 10, y: 20 },
+      { action: "dblclick", x: 10, y: 20, button: "left" },
+      { action: "wheel", x: 10, y: 20, deltaX: 0, deltaY: -120 },
+      { action: "key_down", key: "Control" },
+      { action: "key_up", key: "Control" },
+      { action: "key_press", key: "Enter" },
+      { action: "insert_text", text: "hello" },
+    ];
+    for (const body of validBodies) {
+      const res = await post("/sessions/bs_nonexistent/operator-input", body);
+      expect(res.status).toBe(404);
+      const answer = (await res.json()) as { error: string };
+      expect(answer.error).toBe("unknown_session");
+    }
+  });
+
+  test("operator-input rejects invalid bodies with 422 bad_request", async () => {
+    for (const body of [
+      {}, // action missing
+      { action: "evaluate" }, // off-whitelist
+      { action: "mouse_move", x: 10 }, // y missing (companion rule)
+      { action: "mouse_move", x: 10, y: 20, button: "left" }, // button forbidden
+      { action: "click", x: 10, y: 20, key: "a" }, // key forbidden
+      { action: "wheel", x: 10, y: 20, deltaX: 0 }, // deltaY missing
+      { action: "wheel", x: 10, y: 20, deltaX: 0, deltaY: 10_001 }, // over the delta cap
+      { action: "key_down" }, // key missing
+      { action: "key_down", key: "" }, // empty key
+      { action: "key_down", key: "a".repeat(65) }, // over the key cap
+      { action: "key_down", key: "a\u0000b" }, // NUL byte
+      { action: "insert_text" }, // text missing
+      { action: "insert_text", text: "" }, // empty text
+      { action: "insert_text", text: "a".repeat(513) }, // over the text cap
+      { action: "mouse_move", x: -1, y: 20 }, // negative coordinate
+      { action: "mouse_move", x: 100_001, y: 20 }, // over the coordinate cap
+      { action: "click", x: 10, y: 20, bogus: 1 }, // unknown key (STRICT)
+    ]) {
+      const res = await post("/sessions/bs_nonexistent/operator-input", body);
+      expect(res.status).toBe(422);
+      const answer = (await res.json()) as { error: string };
+      expect(answer.error).toBe("bad_request");
+    }
+  });
+
+  test("takeover-state accepts active true/false (404 on the unknown session)", async () => {
+    for (const active of [true, false]) {
+      const res = await post("/sessions/bs_nonexistent/takeover-state", { active });
+      expect(res.status).toBe(404);
+      const answer = (await res.json()) as { error: string };
+      expect(answer.error).toBe("unknown_session");
+    }
+  });
+
+  test("takeover-state rejects invalid bodies with 422 bad_request", async () => {
+    for (const body of [
+      {}, // active missing
+      { active: "yes" }, // non-boolean
+      { active: 1 }, // non-boolean
+      { active: true, bogus: 1 }, // unknown key (STRICT)
+    ]) {
+      const res = await post("/sessions/bs_nonexistent/takeover-state", body);
+      expect(res.status).toBe(422);
+      const answer = (await res.json()) as { error: string };
+      expect(answer.error).toBe("bad_request");
+    }
+  });
+});

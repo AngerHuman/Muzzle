@@ -422,6 +422,44 @@ describe("recordVideo opt-in and close-time capture", () => {
     expect(existsSync(videoDir)).toBe(false); // raw file wiped anyway
     expect(store.artifactCount("bs_rec-4")).toBe(0);
   });
+
+  test("HITP PR 2: takeover-state active:true suppresses the recording at close (fail-closed, irreversible across active:false, videoDir wiped)", async () => {
+    process.env.NAVIGATOR_MEDIA_RETENTION_MS = "60000";
+    const controls: FakeControls = {
+      contextOptions: undefined,
+      webmBytes: Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.from("webm-data")]),
+    };
+    configureBrowserLaunch({ launcher: async () => makeRecordingBrowser(controls) });
+    await openSession(openInput({ sessionId: "bs_rec-takeover", recordVideo: true }));
+    const videoDir = (controls.contextOptions as { recordVideo?: { dir: string } }).recordVideo
+      ?.dir as string;
+    // The operator takeover suppresses recording IRREVERSIBLY — even though
+    // no password was ever filled in this session.
+    const res = await fetch(`${controlBase}/sessions/bs_rec-takeover/takeover-state`, {
+      method: "POST",
+      headers: { ...controlAuth(), "content-type": "application/json" },
+      body: JSON.stringify({ active: true }),
+    });
+    expect(res.status).toBe(200);
+    expect((await res.json()) as Record<string, unknown>).toEqual({ ok: true, active: true });
+    // active:false must NOT lift the suppression — recordingSuppressed is
+    // IRREVERSIBLE for the rest of the session, so the close below still
+    // discards the recording (pinned end-to-end here).
+    const release = await fetch(`${controlBase}/sessions/bs_rec-takeover/takeover-state`, {
+      method: "POST",
+      headers: { ...controlAuth(), "content-type": "application/json" },
+      body: JSON.stringify({ active: false }),
+    });
+    expect(release.status).toBe(200);
+    expect((await release.json()) as Record<string, unknown>).toEqual({ ok: true, active: false });
+    const result = await closeSession("bs_rec-takeover");
+    expect(result.recording).toBeNull(); // suppressed — no recording descriptor
+    expect(existsSync(videoDir)).toBe(false); // raw tmpfs dir wiped
+    expect(store.artifactCount("bs_rec-takeover")).toBe(0);
+    // No retention window: the session is revoked fully.
+    const probe = await mediaGet("bs_rec-takeover", "0".repeat(32));
+    expect(probe.status).toBe(410);
+  });
 });
 
 describe("control API: GET /sessions/:id/artifacts/:id (Range-aware, Hub-only relay source)", () => {

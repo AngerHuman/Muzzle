@@ -87,6 +87,11 @@ export const BROWSER_ERROR_MESSAGES = {
     "Action triggered a JavaScript dialog, which was auto-dismissed; dialog flows are unsupported.",
   act_native_shortcut:
     "Key targets native browser UI (tab or window management, tab switching, zoom, or chrome focus); browser-chrome shortcuts are unsupported.",
+  // HITP Phase 1 PR 2: the operator-input gate's refusal (navigator answers
+  // 422 shortcut_blocked); distinct from act_native_shortcut, which the
+  // agent-facing browser_act press path keeps.
+  shortcut_blocked:
+    "Operator input refused: the key combo targets native browser UI (tab or window management, tab switching, zoom, or chrome focus); browser-chrome shortcuts are unsupported.",
   act_native_control:
     "Click target is a native picker control (date, time, color, or file input); native picker dialogs are unsupported.",
   act_target_unresolvable:
@@ -197,6 +202,10 @@ export const NAVIGATOR_ERROR_CODE_MAP: Readonly<Record<NavigatorErrorCode, Brows
   act_fill_not_fillable: "act_fill_not_fillable",
   act_dialog_auto_dismissed: "act_dialog_auto_dismissed",
   act_native_shortcut: "act_native_shortcut",
+  // HITP Phase 1 PR 2: the operator-input gate refusal keeps its own
+  // structured meaning through the Hub (the live-view relay surfaces it to
+  // the operator), distinct from the browser_act press refusal above.
+  shortcut_blocked: "shortcut_blocked",
   act_native_control: "act_native_control",
   act_target_unresolvable: "act_target_unresolvable",
   // 0.9.19 drag / browser.reload: NOT idempotent, so their timeout codes
