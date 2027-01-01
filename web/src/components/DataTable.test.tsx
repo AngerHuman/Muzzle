@@ -74,13 +74,18 @@ describe("DataTable", () => {
     expect(headers[1]?.hasAttribute("title")).toBe(false);
   });
 
-  test("rowClassName adds the row state class", () => {
+  test("rowClassName adds the row state class and activatable rows are marked", () => {
     renderTable({
       rowClassName: (row) => (row.revoked ? "exclave-row is-revoked" : "exclave-row"),
     });
     const [first, second] = bodyRows();
-    expect(first?.className).toBe("exclave-row");
-    expect(second?.className).toBe("exclave-row is-revoked");
+    expect(first?.className).toBe("exclave-row is-activatable");
+    expect(second?.className).toBe("exclave-row is-revoked is-activatable");
+  });
+
+  test("rows are marked activatable only when onRowActivate is provided", () => {
+    renderTable({ onRowActivate: undefined });
+    for (const row of bodyRows()) expect(row.classList.contains("is-activatable")).toBe(false);
   });
 
   test("loading shows the skeleton instead of rows and of the empty cell", () => {
@@ -134,6 +139,7 @@ describe("DataTable", () => {
   test("without onRowActivate a row carries no click handler", () => {
     const activated = renderTable({ onRowActivate: undefined });
     expect(bodyRows()[0]?.tabIndex).toBe(-1);
+    expect(bodyRows()[0]?.classList.contains("is-activatable")).toBe(false);
     click(".data-table tbody tr");
     expect(activated).toEqual([]);
   });

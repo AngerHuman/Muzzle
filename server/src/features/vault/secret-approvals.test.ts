@@ -116,6 +116,21 @@ function insertLogin(h: Harness, key: string, username: string, password: string
   });
 }
 
+describe("buildSecretOperationSummary", () => {
+  test("secret summaries do not end with a trailing period", () => {
+    const cases: SecretOperationRequest[] = [
+      { kind: "secret.plain", key: "media_key" },
+      { kind: "secret.plain", key: "media_key", field: "value" },
+      { kind: "secret.inject", key: "media_key", command: "curl", env: { TOKEN: "token" } },
+    ];
+    for (const req of cases) {
+      const summary = buildSecretOperationSummary(req);
+      expect(summary.endsWith(".")).toBe(false);
+      expect(summary.endsWith("requires approval")).toBe(true);
+    }
+  });
+});
+
 describe("preflightSecretAccess", () => {
   test("missing secret, forbidden mode and unknown field fail closed", () => {
     const h = makeHarness();

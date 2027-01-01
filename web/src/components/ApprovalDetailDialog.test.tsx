@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { DECISION_NOTE_MAX_CHARS } from "@muzzle/protocol/admin";
 import { act, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { json, settle, sudoRequest } from "../../test/fixtures";
 import { cleanup, render, type } from "../../test/render";
+import { formatDateTime } from "../format";
 import type { OperationSnapshot } from "../shared/types";
 import { ApprovalDetailDialog } from "./ApprovalDetailDialog";
 
@@ -137,7 +139,7 @@ describe("ApprovalDetailDialog details", () => {
     await settle();
 
     const text = dialogText();
-    expect(text).toContain("sudo systemctl restart nginx");
+    expect(text).toContain("Sudo: systemctl");
     expect(text).toContain("waiting_human");
     expect(text).toContain("laptop");
     // From the audit record: the full argv, never a secret or grant.
@@ -148,6 +150,19 @@ describe("ApprovalDetailDialog details", () => {
     expect(text).toContain("1000");
     expect(text).toContain("Reload nginx after cert update");
     expect(api.calls.some((call) => call.url.startsWith("/api/sudo/requests"))).toBe(true);
+    // The title is built from the structured kind + details, with the command
+    // in monospace, and the dialog carries its scoped readability class.
+    expect(document.querySelector('[role="dialog"]')?.classList.contains("dialog--approval")).toBe(
+      true,
+    );
+    const title = document.querySelector("#approval-detail-title");
+    expect(title?.textContent).toBe("Sudo: systemctl");
+    expect(title?.querySelector("code")?.textContent).toBe("systemctl");
+    // Expires renders as local time while the raw ISO stays in title/dateTime.
+    const expires = document.querySelector('[role="dialog"] time');
+    expect(expires?.getAttribute("dateTime")).toBe("2026-12-12T10:04:00.000Z");
+    expect(expires?.getAttribute("title")).toBe("2026-12-12T10:04:00.000Z");
+    expect(expires?.textContent).toBe(formatDateTime("2026-12-12T10:04:00.000Z"));
   });
 
   test("a secret operation shows its metadata keys only", async () => {
@@ -169,6 +184,19 @@ describe("ApprovalDetailDialog details", () => {
     expect(text).toContain("plain");
     // Non-sudo kinds never read the sudo audit endpoint.
     expect(api.calls.some((call) => call.url.startsWith("/api/sudo/requests"))).toBe(false);
+
+    // The title is structured, the key is monospace and the trailing period is gone.
+    const title = document.querySelector("#approval-detail-title");
+    expect(title?.textContent).toBe("Plain read of secret media_key");
+    expect(title?.textContent).not.toContain("requires approval");
+    expect(title?.querySelector("code")?.textContent).toBe("media_key");
+
+    // Kind shows the human label + tone and keeps the exact wire kind visible.
+    const badge = document.querySelector(".approval-kind .type-badge");
+    expect(badge?.textContent).toBe("Secret read");
+    expect(badge?.className).toContain("type-badge--violet");
+    expect(document.querySelector(".approval-kind__wire")?.textContent).toBe("secret.plain");
+    expect(text).toContain("Two-phase plaintext reveal");
   });
 
   test("a browser fill shows the expected host and field", async () => {
@@ -194,6 +222,61 @@ describe("ApprovalDetailDialog details", () => {
     const text = dialogText();
     expect(text).toContain("app.example.com");
     expect(text).toContain("password");
+    const title = document.querySelector("#approval-detail-title");
+    expect(title?.textContent).toBe("Browser fill of secret ext_vault");
+    expect(title?.querySelector("code")?.textContent).toBe("ext_vault");
+    const badge = document.querySelector(".approval-kind .type-badge");
+    expect(badge?.textContent).toBe("Browser fill");
+    expect(badge?.className).toContain("type-badge--blue");
+    expect(text).toContain("fills a browser login form");
+  });
+
+  test("a browser takeover shows the session id in the title", async () => {
+    stubApi({
+      detail: () =>
+        json(
+          snapshot({
+            kind: "browser.takeover",
+            summary: "Operator takeover requested for browser session bs_123",
+            details: { sessionId: "bs_123", reason: "Complete the checkout" },
+          }),
+        ),
+    });
+    mountDialog();
+    await settle();
+
+    const text = dialogText();
+    expect(text).toContain("bs_123");
+    expect(text).toContain("Complete the checkout");
+    const title = document.querySelector("#approval-detail-title");
+    expect(title?.textContent).toBe("Browser takeover of session bs_123");
+    expect(title?.querySelector("code")?.textContent).toBe("bs_123");
+    const badge = document.querySelector(".approval-kind .type-badge");
+    expect(badge?.textContent).toBe("Browser takeover");
+    expect(badge?.className).toContain("type-badge--blue");
+    expect(text).toContain("exclusive operator control");
+  });
+
+  test("an unknown kind falls back to the summary title and the wire name", async () => {
+    stubApi({
+      detail: () =>
+        json(
+          snapshot({
+            kind: "custom.kind",
+            summary: "Custom approval summary",
+            details: {},
+          }),
+        ),
+    });
+    mountDialog();
+    await settle();
+
+    const title = document.querySelector("#approval-detail-title");
+    expect(title?.textContent).toBe("Custom approval summary");
+    expect(title?.querySelector("code")).toBeNull();
+    const badge = document.querySelector(".approval-kind .type-badge");
+    expect(badge?.textContent).toBe("custom.kind");
+    expect(badge?.className).toBe("type-badge");
   });
 
   test("a failed detail read states the error inline", async () => {
@@ -202,6 +285,16 @@ describe("ApprovalDetailDialog details", () => {
     await settle();
 
     expect(dialogText()).toContain("Operation not found.");
+  });
+
+  test("the decision note uses the shared protocol max-length bound", async () => {
+    stubApi();
+    mountDialog();
+    await settle();
+
+    const note = document.querySelector<HTMLTextAreaElement>("#approval-note");
+    expect(note?.maxLength).toBe(DECISION_NOTE_MAX_CHARS);
+    expect(dialogText()).toContain(`At most ${DECISION_NOTE_MAX_CHARS} characters.`);
   });
 });
 
@@ -346,6 +439,12 @@ describe("ApprovalDetailDialog decisions", () => {
     expect(text).toContain("ask the agent to send a fresh request");
     expect(text).not.toContain("Approve");
     expect(document.querySelector("#approval-note")).toBeNull();
+    // The explanation uses the readable dialog note class, not the tiny field hint.
+    const notes = Array.from(document.querySelectorAll('[role="dialog"] .dialog__note')).map(
+      (note) => note.textContent ?? "",
+    );
+    expect(notes.some((note) => note.includes("expired before the exclave claimed it"))).toBe(true);
+    expect(document.querySelector('[role="dialog"] .field__hint')).toBeNull();
   });
 
   test("0.10.7 T4: a consumed operation whose materialization failed renders as an error with the failure surfaced", async () => {
@@ -374,6 +473,10 @@ describe("ApprovalDetailDialog decisions", () => {
     expect(text).toContain("no grant or value was minted");
     expect(text).toContain("Ask the agent to send a fresh request");
     expect(text).not.toContain("Approve");
+    const failedNote = Array.from(document.querySelectorAll('[role="dialog"] .dialog__note')).find(
+      (note) => note.textContent?.includes("materialization failed") === true,
+    );
+    expect(failedNote).toBeDefined();
 
     // The status pill renders as an error labeled "failed", never a clean "ok".
     const pill = document.querySelector('[role="dialog"] .status-pill');
@@ -463,7 +566,7 @@ describe("ApprovalDetailDialog races and focus (PR 4 review)", () => {
       const url = String(input);
       if (url === `/api/approvals/${OP_ID}`) return heldA; // A's read hangs
       if (url === `/api/approvals/${OP_B}`) {
-        return json(snapshot({ operationId: OP_B, summary: "operation B summary" }));
+        return json(snapshot({ operationId: OP_B, details: { command: "operation-b-command" } }));
       }
       if (url.startsWith("/api/sudo/requests")) return json({ requests: [], nextBefore: null });
       return json({ error: "not found" }, 404);
@@ -473,13 +576,13 @@ describe("ApprovalDetailDialog races and focus (PR 4 review)", () => {
     await settle();
     view.rerender(dialogJsx(OP_B));
     await settle();
-    expect(dialogText()).toContain("operation B summary");
+    expect(dialogText()).toContain("operation-b-command");
 
     // A's late answer arrives now: it must not repaint B's dialog.
-    releaseA(json(snapshot({ operationId: OP_ID, summary: "operation A summary" })));
+    releaseA(json(snapshot({ operationId: OP_ID, details: { command: "operation-a-command" } })));
     await settle();
-    expect(dialogText()).toContain("operation B summary");
-    expect(dialogText()).not.toContain("operation A summary");
+    expect(dialogText()).toContain("operation-b-command");
+    expect(dialogText()).not.toContain("operation-a-command");
     view.unmount();
   });
 

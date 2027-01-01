@@ -57,6 +57,15 @@ export function DataTable<T>({
         onRowActivate(row);
       }
     : undefined;
+  // Mark activatable rows so the stylesheet can give the whole row a pointer
+  // cursor (and only those rows). The explicit Review control stays the
+  // keyboard/screen-reader path; the row click is a pointer shortcut.
+  const rowClass = (row: T): string | undefined => {
+    const classes = [rowClassName?.(row)];
+    if (onRowActivate) classes.push("is-activatable");
+    const joined = classes.filter(Boolean).join(" ");
+    return joined === "" ? undefined : joined;
+  };
 
   return (
     <div className="table-wrap">
@@ -77,7 +86,7 @@ export function DataTable<T>({
             rows.map((row) => (
               <tr
                 key={rowKey(row)}
-                className={rowClassName?.(row)}
+                className={rowClass(row)}
                 onClick={onClick ? (event) => onClick(event, row) : undefined}
               >
                 {columns.map((column) => (

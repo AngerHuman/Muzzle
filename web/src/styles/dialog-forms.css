@@ -91,6 +91,14 @@
   line-height: 1.65;
 }
 
+/* Explanatory prose inside a dialog (expired/failed explanations, kind
+   descriptions): readable body size, not the tiny field-hint scale. */
+.dialog__note {
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
 .dialog__actions {
   display: flex;
   align-items: center;
@@ -127,6 +135,48 @@
   color: var(--faint);
   font-size: 9.5px;
   line-height: 1.45;
+}
+
+/* The approval detail dialog keeps the shared scaffolding but raises its
+   metadata/note readability; scoped so other dialogs and the logs inspector
+   keep their own typography. */
+.dialog--approval .dialog__eyebrow {
+  font-size: 10px;
+}
+
+.dialog--approval .detail-meta__label {
+  font-size: 11px;
+  letter-spacing: 0.05em;
+}
+
+.dialog--approval .detail-meta__value {
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.dialog--approval .field__label {
+  font-size: 12px;
+}
+
+.dialog--approval .field__hint {
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.dialog--approval .type-badge {
+  margin-left: 0;
+  font-size: 10px;
+}
+
+.approval-kind {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.approval-kind__wire {
+  font-size: 11px;
 }
 
 .field-row {

@@ -4,6 +4,15 @@ const dateFormatter = new Intl.DateTimeFormat("en-US", {
   year: "numeric",
 });
 
+const dateTimeFormatter = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
 /**
  * The instant as the table prints it. A string the browser cannot parse is a
  * dash: `Intl.DateTimeFormat` throws a `RangeError` on an invalid date, and a
@@ -13,6 +22,17 @@ export function formatDate(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "—";
   return dateFormatter.format(date);
+}
+
+/**
+ * Local date and time in one compact label (`Dec 12, 2026, 10:04`), used for
+ * expiry instants where a bare date or a raw ISO string is not readable.
+ * An unparseable instant is a dash, like `formatDate`.
+ */
+export function formatDateTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "—";
+  return dateTimeFormatter.format(date);
 }
 
 /**

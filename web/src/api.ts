@@ -537,7 +537,7 @@ export function getApproval(operationId: string): Promise<OperationSnapshot> {
 
 export interface DecideApprovalInput {
   decision: "approve" | "deny";
-  /** Optional human note, stored as `decision_note` (max 512 chars server-side). */
+  /** Optional human note, stored as `decision_note` (bounded by `DECISION_NOTE_MAX_CHARS`). */
   note?: string;
 }
 

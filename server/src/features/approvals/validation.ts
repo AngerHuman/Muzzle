@@ -1,3 +1,4 @@
+import { DECISION_NOTE_MAX_CHARS } from "@muzzle/protocol/admin";
 import { OPERATION_STATUSES, type OperationStatus } from "@muzzle/protocol/operations";
 import {
   CoerceNumber,
@@ -42,8 +43,7 @@ import { invalid, parseDto } from "../../core/validation";
 export const DEFAULT_APPROVALS_LIMIT = 200;
 export const MAX_APPROVALS_LIMIT = 200;
 
-/** Bound of the optional human decision note (`decision_note`). */
-export const DECISION_NOTE_MAX_CHARS = 512;
+export { DECISION_NOTE_MAX_CHARS };
 
 const LIMIT_MESSAGE = `limit must be a whole number between 1 and ${MAX_APPROVALS_LIMIT}.`;
 const DECISION_MESSAGE = 'decision must be one of: "approve", "deny".';

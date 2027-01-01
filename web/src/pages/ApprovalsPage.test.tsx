@@ -4,6 +4,7 @@ import { exclave, json, settle } from "../../test/fixtures";
 import { renderLive } from "../../test/live";
 import { cleanup } from "../../test/render";
 import { installStubWebSocket, lastSocket, restoreStubs } from "../../test/stub-websocket";
+import { formatDateTime } from "../format";
 import type { AdminOperationProjection, OperationSnapshot } from "../shared/types";
 import { ApprovalsPage } from "./ApprovalsPage";
 
@@ -157,13 +158,95 @@ describe("ApprovalsPage queue", () => {
 
     const rows = rowTexts(container);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toContain("Sudo");
+    expect(rows[0]).toContain("Sudo exec");
     expect(rows[0]).toContain("laptop");
     expect(rows[0]).toContain("sudo systemctl restart nginx");
     // A live countdown in m:ss form, not a raw ISO string.
     expect(rows[0]).toMatch(/\d+:\d{2}/);
     expect(rows[0]).toContain("waiting_human");
     expect(chip("Pending").textContent).toContain("1");
+    expect(container.querySelector("tbody tr")?.classList.contains("is-activatable")).toBe(true);
+    // The count pill states that it counts loaded rows, not a server total.
+    expect(container.querySelector(".count-pill")?.textContent).toBe("1 loaded");
+  });
+
+  test("kind badges use human labels and category tones; unknown kinds keep their wire name", async () => {
+    const kinds = [
+      ["sudo.exec", "Sudo exec", "type-badge--warn"],
+      ["secret.plain", "Secret read", "type-badge--violet"],
+      ["secret.inject", "Secret inject", "type-badge--violet"],
+      ["secret.browser", "Browser fill", "type-badge--blue"],
+      ["browser.takeover", "Browser takeover", "type-badge--blue"],
+      ["custom.kind", "custom.kind", null],
+    ] as const;
+    const rows = kinds.map(([kind]) => projection({ operationId: `op_${kind}`, kind }));
+    const { container } = await mountPage({ pending: rows, all: rows });
+
+    const badges = Array.from(container.querySelectorAll("tbody tr .type-badge")).map((badge) => ({
+      text: badge.textContent,
+      className: badge.className,
+      title: badge.getAttribute("title"),
+    }));
+    for (const [kind, label, tone] of kinds) {
+      const badge = badges.find((item) => item.text === label);
+      expect(badge).toBeDefined();
+      if (tone === null) {
+        expect(badge?.className).toBe("type-badge");
+      } else {
+        expect(badge?.className).toContain(tone);
+      }
+      expect(badge?.className).toContain("type-badge");
+      // The exact wire kind stays available in the tooltip.
+      expect(badge?.title).toBe(kind);
+    }
+  });
+
+  test("History shows the local expiry time and adapts the column header", async () => {
+    const expiresAt = "2026-12-12T10:04:00.000Z";
+    const expired = projection({
+      operationId: OP_DENIED,
+      status: "expired",
+      expiresAt,
+    });
+    const withoutExpiry = projection({
+      operationId: "op_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      status: "denied",
+      expiresAt: null,
+    });
+    const { container } = await mountPage({
+      pending: [projection()],
+      all: [expired, withoutExpiry, projection()],
+    });
+
+    const headers = () =>
+      Array.from(container.querySelectorAll("thead th")).map((th) => th.textContent);
+    expect(headers()).toContain("Expires in");
+
+    clickEl(chip("History"));
+    expect(headers()).toContain("Expires at");
+    const cells = Array.from(container.querySelectorAll("tbody tr time")).map((time) => ({
+      dateTime: time.getAttribute("dateTime"),
+      text: time.textContent,
+    }));
+    expect(cells).toContainEqual({ dateTime: expiresAt, text: formatDateTime(expiresAt) });
+    // The denied row without an expiry keeps the dash instead of a date.
+    const rows = rowTexts(container);
+    const deniedRow = rows.find((text) => text.includes("denied"));
+    expect(deniedRow).toBeDefined();
+    expect(deniedRow).toContain("—");
+  });
+
+  test("the pending countdown carries the absolute local expiry in its tooltip", async () => {
+    const expiresAt = new Date(Date.now() + 300_000).toISOString();
+    const { container } = await mountPage({
+      pending: [projection({ expiresAt })],
+      all: [projection({ expiresAt })],
+    });
+
+    const time = container.querySelector("tbody tr time");
+    expect(time?.getAttribute("dateTime")).toBe(expiresAt);
+    expect(time?.getAttribute("title")).toBe(formatDateTime(expiresAt));
+    expect(time?.textContent).toMatch(/\d+:\d{2}/);
   });
 
   test("the history tab shows terminal rows and hides the pending ones", async () => {
@@ -338,7 +421,7 @@ describe("ApprovalsPage detail and decisions", () => {
     await settle();
 
     const dialog = document.querySelector('[role="dialog"]');
-    expect(dialog?.textContent).toContain("sudo systemctl restart nginx");
+    expect(dialog?.textContent).toContain("Sudo: systemctl");
     expect(dialog?.textContent).toContain("/usr/bin/systemctl");
   });
 
@@ -467,9 +550,7 @@ describe("ApprovalsPage review button and read races (PR 4 review)", () => {
 
     clickEl(button as HTMLElement);
     await settle();
-    expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
-      "sudo systemctl restart nginx",
-    );
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Sudo: systemctl");
   });
 
   test("a stale pending snapshot cannot overwrite a newer terminal row", async () => {

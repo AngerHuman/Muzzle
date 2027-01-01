@@ -25,6 +25,25 @@
   letter-spacing: 0.04em;
   text-transform: uppercase;
   vertical-align: 1px;
+  white-space: nowrap;
+}
+
+.type-badge--warn {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.type-badge--violet {
+  border-color: var(--violet-border);
+  background: var(--violet-soft);
+  color: var(--violet-text);
+}
+
+.type-badge--blue {
+  border-color: var(--blue-border);
+  background: var(--blue-soft);
+  color: var(--blue-text);
 }
 
 .input--area {
