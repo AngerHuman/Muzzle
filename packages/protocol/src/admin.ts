@@ -30,7 +30,9 @@ export const ADMIN_RESYNC_MIN_INTERVAL_MS = 1_000;
 
 // --- exclaves and sessions -----------------------------------------------------------
 
-export type ExclaveStatus = "active" | "revoked";
+/** The exclave lifecycle statuses; runtime form for the wire guards (CR22-03). */
+export const EXCLAVE_STATUSES = ["active", "revoked"] as const;
+export type ExclaveStatus = (typeof EXCLAVE_STATUSES)[number];
 
 export interface ExclaveRecord {
   id: string;

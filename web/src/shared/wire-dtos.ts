@@ -1,4 +1,17 @@
-import { CONFIG_FIELD_TYPES, SOURCE_STATUSES } from "@muzzle/protocol/admin";
+import {
+  type AdminOperationProjection,
+  CONFIG_FIELD_TYPES,
+  EXCLAVE_STATUSES,
+  type ExclaveRecord,
+  type ExclaveSession,
+  type OpLogEntry,
+  type SecretRecord,
+  SOURCE_STATUSES,
+  type SourceConfigDescriptor,
+  type SourceConfigFieldDescriptor,
+  type SourceKindDescriptor,
+  type SourceRecord,
+} from "@muzzle/protocol/admin";
 import { OPERATION_STATUSES } from "@muzzle/protocol/operations";
 import { UPDATE_STATUSES } from "@muzzle/protocol/update";
 import {
@@ -91,7 +104,7 @@ export class ExclaveRecordDto extends Validator {
   @IsString()
   createdAt!: string;
 
-  @IsIn(["active", "revoked"])
+  @IsIn(EXCLAVE_STATUSES)
   status!: string;
 
   @IsNumber(ANY_NUMBER)
@@ -416,9 +429,11 @@ export class SourceConfigFieldDto extends Validator {
   required!: boolean;
 
   // Absent or an array of strings; null fails (the old check rejected it).
+  // readonly to match SourceConfigFieldDescriptor.values (type-only; the
+  // validator still assigns a fresh mutable array).
   @IsArrayOf("string")
   @IsOptional()
-  values?: string[];
+  values?: readonly string[];
 }
 
 export class SourceConfigDto extends Validator {
@@ -443,3 +458,54 @@ export class SourceKindDescriptorDto extends Validator {
   @Type(() => SourceConfigDto)
   config!: SourceConfigDto;
 }
+
+// --- compile-time protocol contract checks (CR22-03) ---------------------------
+//
+// Every wire DTO above mirrors a @muzzle/protocol interface. These assertions
+// make a field rename or type change in the protocol break `bun run typecheck`
+// here instead of silently dropping every row at runtime (the CR17-02 gap):
+// `Pick<Interface, keyof Dto>` requires each DTO field to exist on the
+// interface (a rename fails the key correspondence) and to be assignable to
+// the DTO's declared type (a type change fails the extends). The check runs
+// interface→DTO, so a DTO that is MORE lenient than the interface — wider
+// `string` fields narrowed at runtime by @IsIn, nullable tolerances for older
+// gateways — still passes. Intentional pass-through fields the DTO omits
+// (sudo, details, provenance, baseUrl, createdAt/updatedAt, refreshTtlMs,
+// maxConcurrent, …) are simply not picked. The two nested config DTOs whose
+// element types are DTO classes rather than the descriptor interfaces (and
+// whose arrays the interface declares readonly) use the key-correspondence
+// form, which still fails on a rename; their leaf fields are covered strictly
+// through SourceConfigFieldDto above.
+
+type AssertContract<T extends true> = T;
+
+/** Strict form: every DTO field exists on the interface with a compatible type. */
+type WireDtoContract<Dto, Interface> =
+  Exclude<keyof Dto, keyof Interface> extends never
+    ? Pick<Interface, Extract<keyof Dto, keyof Interface>> extends Dto
+      ? true
+      : false
+    : false;
+
+/** Key-correspondence form for nested DTOs with DTO-class element types. */
+type WireDtoKeys<Dto, Interface> = Exclude<keyof Dto, keyof Interface> extends never ? true : false;
+
+type _SecretModesContract = AssertContract<WireDtoContract<SecretModesDto, SecretModes>>;
+type _ExclaveRecordContract = AssertContract<WireDtoContract<ExclaveRecordDto, ExclaveRecord>>;
+type _ExclaveSessionContract = AssertContract<WireDtoContract<ExclaveSessionDto, ExclaveSession>>;
+type _OpLogEntryContract = AssertContract<WireDtoContract<OpLogEntryDto, OpLogEntry>>;
+type _AdminOperationProjectionContract = AssertContract<
+  WireDtoContract<AdminOperationProjectionDto, AdminOperationProjection>
+>;
+type _SecretRecordContract = AssertContract<WireDtoContract<SecretRecordDto, SecretRecord>>;
+type _SourceFreshnessContract = AssertContract<
+  WireDtoContract<SourceFreshnessDto, SourceRecord["freshness"]>
+>;
+type _SourceSummaryContract = AssertContract<WireDtoContract<SourceSummaryDto, SourceRecord>>;
+type _SourceConfigFieldContract = AssertContract<
+  WireDtoContract<SourceConfigFieldDto, SourceConfigFieldDescriptor>
+>;
+type _SourceConfigContract = AssertContract<WireDtoKeys<SourceConfigDto, SourceConfigDescriptor>>;
+type _SourceKindDescriptorContract = AssertContract<
+  WireDtoKeys<SourceKindDescriptorDto, SourceKindDescriptor>
+>;
