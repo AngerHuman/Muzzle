@@ -91,12 +91,9 @@ export function parseUpdateManifest(answer: Record<string, unknown>): UpdateMani
   }
   const manifest = envelope.value.manifest;
   if (manifest === null) return null;
-  return {
-    version: manifest.version,
-    sha256: manifest.sha256,
-    sizeBytes: manifest.sizeBytes,
-    allowDowngrade: manifest.allowDowngrade,
-  };
+  // The validated value already is the exact UpdateManifest shape (the
+  // validator keeps only the declared fields), so it passes through as-is.
+  return manifest;
 }
 
 /**
@@ -129,12 +126,8 @@ export function parseUpdateChunk(
   if (chunk.eof && chunk.offset + bytes.byteLength !== chunk.sizeBytes) {
     throw new Error("muzzle: update.fetch claimed eof before the end of the artifact");
   }
-  return {
-    offset: chunk.offset,
-    dataBase64: chunk.dataBase64,
-    eof: chunk.eof,
-    sizeBytes: chunk.sizeBytes,
-  };
+  // The validated value already is the exact UpdateChunk shape.
+  return chunk;
 }
 
 /** Strict base64 decode: `null` for anything that is not valid base64. */
@@ -193,5 +186,6 @@ export function parseStagedMarker(contents: string): StagedMarker | null {
   }
   const parsed = StagedMarkerDto.validate(raw);
   if (!parsed.ok) return null;
-  return { version: parsed.value.version, sha256: parsed.value.sha256 };
+  // Strict validation already reduced the marker to exactly `{ version, sha256 }`.
+  return parsed.value;
 }
