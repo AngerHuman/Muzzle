@@ -180,33 +180,42 @@ batch reports and summarized here):
 
 ## Verification results for this gate (CR23-01)
 
-Executed in the `fix/0.10.23-clean-room-batch` worktree at `c380a4c1`
-(bun 1.5.0 at `~/.bun/bin/bun`; `bun install --frozen-lockfile` exit 0,
-no lockfile churn). Exact commands and results:
+Executed in the `fix/0.10.23-clean-room-batch` worktree (bun 1.5.0 at
+`~/.bun/bin/bun`; `bun install --frozen-lockfile` exit 0, no lockfile
+churn). The first pass ran at `c380a4c1` + this note (`e55d1690`); the
+CR23-01 review follow-up `e8b277ea` (declaration-file exclusion in
+`scripts/check-coverage.ts`) then landed, and `check`, `typecheck`,
+`test:coverage` and `coverage:check` were re-run at that state — the
+table below reflects the re-run. The bench/build/e2e rows were measured
+at `e55d1690` and carry over unchanged: the follow-up touches only the
+coverage gate script and this note. Exact commands and results:
 
-| Command                              | Exit  | Result                                                                                                                                                                         |
-| ------------------------------------ | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `bun run check`                      | 0     | 857 files (856 at base + this note); 19 warnings / 9 infos — the pre-existing baseline, none new                                                                               |
-| `bun run typecheck`                  | 0     | all 12 workspaces                                                                                                                                                              |
-| `bun run test:coverage`              | 0     | **6191 pass / 3 skip / 0 fail**, 342 files, 163647 expects, 209.19s; the 3 skips are root-only tests (browser-launcher per-session-uid x2, Executor.exec root-owned binary x1) |
-| `bun run coverage:check`             | **1** | **pre-existing failure on the clean base** — see the coverage section below                                                                                                    |
-| `bun run bench:server`               | 0     | all contract checks `ok: true`; startup 140 ms, latency p50 0.24 ms / p95 0.47 ms                                                                                              |
-| `bun run check:compose`              | 0     | generator drift check + all render smoke scenarios pass (Docker Compose v5.8.1; `docker compose config` only, no builds/starts)                                                |
-| `bun run build:web`                  | 0     | web bundle built                                                                                                                                                               |
-| `bun run build:client`               | 0     | `dist/muzzle-exclave` compiled                                                                                                                                                 |
-| `bun run build:execd`                | 0     | `dist/muzzle-execd` compiled                                                                                                                                                   |
-| `bun run bench:compact-snapshot`     | 0     | ALL THRESHOLDS PASS (compaction, diff, ref-safety, CPU)                                                                                                                        |
-| `bun run bench:inline-visual`        | 0     | all acceptance checks true (wire cap, dedup, ladder)                                                                                                                           |
-| `bun test ./e2e/binary.e2e.ts`       | 0     | **12 pass / 0 fail**, 129 expects (compiled exclave vs real server, free ports, temp dirs)                                                                                     |
-| `bun test ./e2e/db-downgrade.e2e.ts` | 0     | **3 pass / 0 fail**, 18 expects (pin v0.9.21 @ `8496f505`; cached old worktree, no new worktree created)                                                                       |
+| Command                              | Exit | Result                                                                                                                                                                                                    |
+| ------------------------------------ | ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bun run check`                      | 0    | 857 files (856 at base + this note); 19 warnings / 9 infos — the pre-existing baseline, none new                                                                                                          |
+| `bun run typecheck`                  | 0    | all 12 workspaces                                                                                                                                                                                         |
+| `bun run test:coverage`              | 0    | **6191 pass / 3 skip / 0 fail**, 342 files, 151312 expects, 208.27s (re-run at follow-up HEAD); the 3 skips are root-only tests (browser-launcher per-session-uid x2, Executor.exec root-owned binary x1) |
+| `bun run coverage:check`             | 0    | **green after follow-up `e8b277ea`** — 376 product files in lcov, lines-hit 92.9% (46476/50026) >= 92% floor; see the coverage section below                                                              |
+| `bun run bench:server`               | 0    | all contract checks `ok: true`; startup 140 ms, latency p50 0.24 ms / p95 0.47 ms                                                                                                                         |
+| `bun run check:compose`              | 0    | generator drift check + all render smoke scenarios pass (Docker Compose v5.8.1; `docker compose config` only, no builds/starts)                                                                           |
+| `bun run build:web`                  | 0    | web bundle built                                                                                                                                                                                          |
+| `bun run build:client`               | 0    | `dist/muzzle-exclave` compiled                                                                                                                                                                            |
+| `bun run build:execd`                | 0    | `dist/muzzle-execd` compiled                                                                                                                                                                              |
+| `bun run bench:compact-snapshot`     | 0    | ALL THRESHOLDS PASS (compaction, diff, ref-safety, CPU)                                                                                                                                                   |
+| `bun run bench:inline-visual`        | 0    | all acceptance checks true (wire cap, dedup, ladder)                                                                                                                                                      |
+| `bun test ./e2e/binary.e2e.ts`       | 0    | **12 pass / 0 fail**, 129 expects (compiled exclave vs real server, free ports, temp dirs)                                                                                                                |
+| `bun test ./e2e/db-downgrade.e2e.ts` | 0    | **3 pass / 0 fail**, 18 expects (pin v0.9.21 @ `8496f505`; cached old worktree, no new worktree created)                                                                                                  |
 
 Not executed, with prerequisites and reasons (no skipped command is
 claimed as passed):
 
 - **`bun run verify` as a single command** — not run as one invocation;
-  every component was run individually above. The aggregate would exit 1
-  at `coverage:check` because of the pre-existing failure below, and at
-  `test:e2e` for the root-suite reason below.
+  every component was run individually above. With follow-up `e8b277ea`
+  landed, every locally-runnable component exits 0. `test:e2e` was not
+  run as a whole for the host-safety reason below — a deliberate skip,
+  not a known exit-1 failure. (Before `e8b277ea`, `coverage:check`
+  deterministically exited 1 on the `.sql.d.ts` records; see the
+  coverage section.)
 - **`bun run test:e2e` (binary + sudo) as a whole / `e2e/sudo.e2e.ts`** —
   skipped. On this host the sudo suite's real-root cases **auto-activate**
   (`rootAvailable()` = Linux + `/run/systemd/system` present +
@@ -241,8 +250,12 @@ claimed as passed):
 
 ## Coverage gate status and ratchet decision
 
-`bun run coverage:check` **fails on the clean integrated base**
-(`c380a4c1`, unmodified worktree) with exit 1:
+**Status: green.** `bun run coverage:check` exits 0 at this note's HEAD
+(after follow-up `e8b277ea`): 376 product files present in lcov, product
+lines-hit **92.9%** (46476/50026) against the 92% floor.
+
+History, for the record: on the clean integrated base (`c380a4c1`) and at
+`e55d1690` the gate exited 1 with:
 
 ```
 coverage manifest: product files without an lcov SF record:
@@ -255,38 +268,40 @@ coverage manifest: product files without an lcov SF record:
 Root cause: the four `*.sql.d.ts` files added by CR19-03 (`2cdb6e67`) are
 pure compile-time declarations (`declare const source: string; export
 default source;`) for the `.sql` text imports. They are erased at compile
-time, so `bun test --coverage` can never emit an `SF` record for them, and
-they were never added to the `TYPES_ONLY` exemption. The failure has
-existed on this line since CR19-03 landed; the CR19-CR22 batch reports ran
-`check`/`typecheck`/focused suites but not the full coverage gate, so it
-was not caught earlier. It is **not** caused by any CR23-01 change (this
-batch touches no code).
+time and never loaded at runtime, so `bun test --coverage` can never emit
+an `SF` record for them, and the gate's `walk()` matched them via its
+`/\.(ts|tsx)$/` filter. The failure had existed on this line since CR19-03
+landed; the CR19-CR22 batch reports ran `check`/`typecheck`/focused suites
+but not the full coverage gate, so it was not caught earlier.
 
-Independent measurement with the gate's exact percentage logic over the
-fresh `coverage/lcov.info`: product lines-hit **92.90%**
-(46476/50026) — above the 92% floor and above the 92.7% measured when the
-ratchet landed at 0.10.10. The eight product files without `SF` records
-are the three `E2E_ONLY` entry points, one `TYPES_ONLY` declaration module
-(`server/src/core/browser-policy.ts`; the other, `packages/validator/src/types.ts`,
-is side-effect imported by `server/test/coverage-manifest.test.ts` and does
-carry a record), and the four `.sql.d.ts` files above.
+Fix (CR23-01 review follow-up `e8b277ea`, this branch):
+`scripts/check-coverage.ts` `walk()` now excludes `*.d.ts` declaration
+files outright instead of requiring per-file `TYPES_ONLY` entries —
+declaration files are a category that is never executable, unlike the
+`TYPES_ONLY` `.ts` modules, which are loadable and side-effect imported by
+`server/test/coverage-manifest.test.ts`. `MIN_PRODUCT_LINES_HIT_PCT` stays
+92, the `LH > 0` per-file floor and the `E2E_ONLY`/`TYPES_ONLY` semantics
+are unchanged, and every other product file count is unchanged (376 files
+walked now vs 380 before; the four `.d.ts` files contributed no lcov
+records, so the measured percentage is identical before and after the fix:
+46476/50026 = 92.9%).
 
-**Ratchet decision: `MIN_PRODUCT_LINES_HIT_PCT` stays at 92.** Reasons:
-(1) the gate currently exits before the percentage check, so a raise
-cannot be demonstrated through the gate itself; (2) 92.7% -> 92.9% is
-within the run-to-run variance the floor was explicitly set to absorb;
-(3) the brief permits raising only when the improvement is clearly
-measured and safe. Recommended follow-up (out of scope here — gates may
-not be modified outside the optional ratchet): add the four `.sql.d.ts`
-declaration files to `TYPES_ONLY` (or exclude `*.d.ts` in the gate's
-file walk), then re-run `bun run coverage:check` and consider the ratchet
-on a green gate.
+**Ratchet decision: `MIN_PRODUCT_LINES_HIT_PCT` stays at 92.** The gate is
+now green and the percentage check is actually exercised end-to-end, but
+92.7% (measured when the ratchet landed at 0.10.10) -> 92.9% is within the
+run-to-run variance the floor was explicitly set to absorb, and the brief
+permits raising only on a clearly measured, safe improvement — a 0.2-point
+move inside the variance band is not one. The floor is unchanged; the gate
+now enforces it.
 
 ## Residual risks and blockers for release sign-off
 
-1. **Coverage gate red on the base** (pre-existing, root cause above) —
-   `bun run verify` cannot pass end-to-end until the `.sql.d.ts`
-   exemption follow-up lands.
+1. **Coverage gate failure on the base — resolved** by follow-up
+   `e8b277ea` on this branch (declaration-file exclusion in
+   `scripts/check-coverage.ts`); `bun run coverage:check` now exits 0 and
+   the percentage floor is enforced end-to-end. The remaining
+   `bun run verify` gap is the host-safety-skipped `test:e2e` (item 2),
+   not the coverage gate.
 2. **Root sudo E2E unexecuted** — the `MUZZLE_E2E_REQUIRE_ROOT=1` release
    gate still needs a dedicated lab host or green CI e2e-root run;
    `e2e/sudo.e2e.ts` root cases (and its A1 cases) were not executed here.
