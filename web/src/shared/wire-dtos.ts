@@ -437,14 +437,18 @@ export class SourceConfigFieldDto extends Validator {
 }
 
 export class SourceConfigDto extends Validator {
+  // readonly property types match SourceConfigDescriptor so the compile-time
+  // contract below asserts real assignability through the nested DTO-class
+  // element types (type-only; the validator still assigns fresh mutable
+  // arrays, which are assignable to the readonly declarations).
   @IsArrayOf(() => SourceConfigFieldDto)
-  fields!: SourceConfigFieldDto[];
+  fields!: readonly SourceConfigFieldDto[];
 
   @Custom(isStringGroups)
-  together!: string[][];
+  together!: readonly (readonly string[])[];
 
   @IsArrayOf("string")
-  atLeastOneOf!: string[];
+  atLeastOneOf!: readonly string[];
 }
 
 export class SourceKindDescriptorDto extends Validator {
@@ -471,11 +475,12 @@ export class SourceKindDescriptorDto extends Validator {
 // `string` fields narrowed at runtime by @IsIn, nullable tolerances for older
 // gateways — still passes. Intentional pass-through fields the DTO omits
 // (sudo, details, provenance, baseUrl, createdAt/updatedAt, refreshTtlMs,
-// maxConcurrent, …) are simply not picked. The two nested config DTOs whose
-// element types are DTO classes rather than the descriptor interfaces (and
-// whose arrays the interface declares readonly) use the key-correspondence
-// form, which still fails on a rename; their leaf fields are covered strictly
-// through SourceConfigFieldDto above.
+// maxConcurrent, …) are simply not picked. The nested config DTOs declare
+// readonly property types matching their descriptor interfaces, so the strict
+// assignability form holds structurally through the DTO-class element types
+// (SourceConfigFieldDescriptor is assignable to SourceConfigFieldDto, and
+// SourceConfigDescriptor to SourceConfigDto) — a nested element-type drift
+// fails the extends just like a leaf-field drift does.
 
 type AssertContract<T extends true> = T;
 
@@ -486,9 +491,6 @@ type WireDtoContract<Dto, Interface> =
       ? true
       : false
     : false;
-
-/** Key-correspondence form for nested DTOs with DTO-class element types. */
-type WireDtoKeys<Dto, Interface> = Exclude<keyof Dto, keyof Interface> extends never ? true : false;
 
 type _SecretModesContract = AssertContract<WireDtoContract<SecretModesDto, SecretModes>>;
 type _ExclaveRecordContract = AssertContract<WireDtoContract<ExclaveRecordDto, ExclaveRecord>>;
@@ -505,7 +507,9 @@ type _SourceSummaryContract = AssertContract<WireDtoContract<SourceSummaryDto, S
 type _SourceConfigFieldContract = AssertContract<
   WireDtoContract<SourceConfigFieldDto, SourceConfigFieldDescriptor>
 >;
-type _SourceConfigContract = AssertContract<WireDtoKeys<SourceConfigDto, SourceConfigDescriptor>>;
+type _SourceConfigContract = AssertContract<
+  WireDtoContract<SourceConfigDto, SourceConfigDescriptor>
+>;
 type _SourceKindDescriptorContract = AssertContract<
-  WireDtoKeys<SourceKindDescriptorDto, SourceKindDescriptor>
+  WireDtoContract<SourceKindDescriptorDto, SourceKindDescriptor>
 >;
