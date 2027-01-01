@@ -188,10 +188,19 @@ describe("schema/protocol CHECK parity (CR22-02)", () => {
     expect(tableSql(db, "ops_log")).toContain(`CHECK (status IN (${expected}))`);
   });
 
-  test("secret_sources.refresh_mode CHECK lists exactly REFRESH_MODES", () => {
+  test("secret_sources.refresh_mode CHECK keeps the pre-CR22 byte order and the REFRESH_MODES member set", () => {
     const db = openDatabase(":memory:");
-    const expected = REFRESH_MODES.map((mode) => `'${mode}'`).join(",");
-    expect(tableSql(db, "secret_sources")).toContain(`CHECK (refresh_mode IN (${expected}))`);
+    const sql = tableSql(db, "secret_sources");
+    // Byte-exact pre-CR22 rendering: the IN-list member order ('op','cache')
+    // is preserved even though the member set is derived from REFRESH_MODES
+    // (whose array order is cache-first) — the rendered DDL does not change.
+    expect(sql).toContain("CHECK (refresh_mode IN ('op','cache'))");
+    // The member set still matches the protocol constant exactly, so a mode
+    // added to REFRESH_MODES lands in the CHECK automatically.
+    const match = /CHECK \(refresh_mode IN \(([^)]*)\)\)/.exec(sql);
+    expect(match).not.toBeNull();
+    const members = (match?.[1] ?? "").split(",").map((token) => token.trim().slice(1, -1));
+    expect([...members].sort()).toEqual([...REFRESH_MODES].sort());
   });
 
   test("secrets.exclave_scope CHECK lists exactly SECRET_EXCLAVE_SCOPES", () => {

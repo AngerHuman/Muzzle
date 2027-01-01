@@ -41,7 +41,16 @@ function sqlStringList(values: readonly string[]): string {
 const OPERATION_STATUS_SQL_LIST = sqlStringList(OPERATION_STATUSES);
 const ACTIVE_OPERATION_STATUS_SQL_LIST = sqlStringList(ACTIVE_OPERATION_STATUSES);
 const OPS_LOG_STATUS_SQL_LIST = sqlStringList(OP_STATUSES);
-const REFRESH_MODES_SQL_LIST = sqlStringList(REFRESH_MODES);
+// secret_sources.refresh_mode renders in the pre-CR22 hardcoded order
+// ('op','cache') — the rendered DDL stays byte-exact — while the member SET
+// is still derived from REFRESH_MODES (whose array order is cache-first): a
+// mode added to the protocol constant lands in the CHECK automatically,
+// appended after the historical members.
+const REFRESH_MODE_DDL_ORDER = ["op", "cache"] as const;
+const REFRESH_MODES_SQL_LIST = sqlStringList([
+  ...REFRESH_MODE_DDL_ORDER.filter((mode) => (REFRESH_MODES as readonly string[]).includes(mode)),
+  ...REFRESH_MODES.filter((mode) => !(REFRESH_MODE_DDL_ORDER as readonly string[]).includes(mode)),
+]);
 const SECRET_EXCLAVE_SCOPES_SQL_LIST = sqlStringList(SECRET_EXCLAVE_SCOPES);
 const SUDO_POLICIES_SQL_LIST = sqlStringList(SUDO_POLICIES);
 
