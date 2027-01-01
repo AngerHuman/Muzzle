@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import { normalizeSnapshotCompanion } from "@muzzle/protocol/browser-dto";
+import { type NavigatorErrorCode, normalizeSnapshotCompanion } from "@muzzle/protocol/browser-dto";
 import { MediaRangeHeaderDto } from "@muzzle/protocol/egress-dto";
 import {
   mediaContentRange,
@@ -139,6 +139,20 @@ function json(status: number, body: Record<string, unknown>): Response {
   });
 }
 
+/**
+ * Error responses carry a protocol `NavigatorErrorCode` (CR22-01): a new raw
+ * error literal fails compile until it joins the shared vocabulary, so the
+ * Hub's exhaustive map keeps classifying every code this API can emit. The
+ * serialized body is byte-identical to a hand-written `{ error: ... }` literal.
+ */
+function jsonError(
+  status: number,
+  code: NavigatorErrorCode,
+  extra: Record<string, unknown> = {},
+): Response {
+  return json(status, { error: code, ...extra });
+}
+
 function authorize(req: Request, expectedToken: string): boolean {
   const header = req.headers.get("authorization") ?? "";
   const presented = header.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
@@ -160,15 +174,15 @@ async function readValidatedBody<T>(req: Request, Dto: ValidatorClass<T>): Promi
   const body = await readBoundedJsonBody(req);
   if (!body.ok) {
     return body.error === "payload_too_large"
-      ? { ok: false, response: json(413, { error: "payload_too_large" }) }
-      : { ok: false, response: json(422, { error: "bad_request" }) };
+      ? { ok: false, response: jsonError(413, "payload_too_large") }
+      : { ok: false, response: jsonError(422, "bad_request") };
   }
   // An empty body reads as {} — the DTO decides whether that is acceptable.
   const raw: unknown = body.empty ? {} : body.value;
   const parsed = Dto.validate<T>(raw);
   return parsed.ok
     ? { ok: true, value: parsed.value }
-    : { ok: false, response: json(422, { error: "bad_request" }) };
+    : { ok: false, response: jsonError(422, "bad_request") };
 }
 
 /**
@@ -188,19 +202,16 @@ async function withBody<T>(
 
 function navigatorErrorResponse(err: unknown): Response {
   if (err instanceof UnknownSessionError) {
-    return json(404, { error: "unknown_session" });
+    return jsonError(404, "unknown_session");
   }
   if (err instanceof NavigatorError) {
     // NavigatorError messages are sanitized by construction in sessions.ts.
     // The structured code is serialized so the Hub can map by code, not
     // message substring (e.g. screenshot_too_large).
-    return json(500, {
-      error: err.code ?? "navigator_error",
-      message: err.message,
-    });
+    return jsonError(500, err.code ?? "navigator_error", { message: err.message });
   }
   // Unexpected errors are never echoed: they can embed page content or values.
-  return json(500, { error: "navigator_error", message: "internal error" });
+  return jsonError(500, "navigator_error", { message: "internal error" });
 }
 
 /**
@@ -238,21 +249,21 @@ async function handle(
   revokeStale: (hubBootId: string) => Promise<number>,
 ): Promise<Response> {
   if (!authorize(req, token)) {
-    return json(401, { error: "unauthorized" });
+    return jsonError(401, "unauthorized");
   }
   const route = matchRoute(url.pathname);
   if (route === null) {
-    return json(404, { error: "not_found" });
+    return jsonError(404, "not_found");
   }
   if (req.method !== ROUTE_METHODS[route.name]) {
-    return json(405, { error: "method_not_allowed" });
+    return jsonError(405, "method_not_allowed");
   }
   if (route.sessionId !== null) {
     // A malformed id can never name a live session; SessionPathDto is a
     // non-transforming check, so the raw segment remains the validated value.
     const parsedId = SessionPathDto.validate({ sessionId: route.sessionId });
     if (!parsedId.ok) {
-      return json(404, { error: "unknown_session" });
+      return jsonError(404, "unknown_session");
     }
   }
 
@@ -437,24 +448,24 @@ async function handle(
         // destroyed on close/revoke. Logs carry ids/sizes only — never bytes.
         const parsedArtifactId = ArtifactIdDto.validate({ artifactId: route.artifactId });
         if (!parsedArtifactId.ok) {
-          return json(404, { error: "not_found" });
+          return jsonError(404, "not_found");
         }
         const artifact = service.lookupControlArtifact(
           route.sessionId,
           parsedArtifactId.value.artifactId,
         );
         if (artifact === null) {
-          return json(404, { error: "not_found" });
+          return jsonError(404, "not_found");
         }
         const rangeParsed = MediaRangeHeaderDto.validate({
           range: req.headers.get("range") ?? undefined,
         });
         if (!rangeParsed.ok) {
-          return json(400, { error: "bad_request" });
+          return jsonError(400, "bad_request");
         }
         const resolution = resolveMediaRange(rangeParsed.value.range, artifact.byteLength);
         if (resolution.kind === "syntax") {
-          return json(400, { error: "bad_request" });
+          return jsonError(400, "bad_request");
         }
         if (resolution.kind === "multi" || resolution.kind === "unsatisfiable") {
           return new Response(null, {
@@ -473,7 +484,7 @@ async function handle(
             : artifact.data;
         const opened = service.openControlArtifactStream(route.sessionId, body);
         if (opened === null) {
-          return json(429, { error: "media_stream_cap" });
+          return jsonError(429, "media_stream_cap");
         }
         const headers = new Headers({
           "content-type": artifact.mimeType,
@@ -537,7 +548,7 @@ async function handle(
         // profile is not an error here.
         const parsedId = ProfilePathDto.validate({ profileId: route.profileId });
         if (!parsedId.ok) {
-          return json(422, { error: "bad_request" });
+          return jsonError(422, "bad_request");
         }
         const deleted = service.deleteSavedProfile(parsedId.value.profileId);
         logLine({
@@ -626,7 +637,7 @@ export function startControlApi(options: ControlApiOptions): ReturnType<typeof B
         );
       } catch {
         // Never echo unexpected errors: they can embed page content or values.
-        response = json(500, { error: "navigator_error", message: "internal error" });
+        response = jsonError(500, "navigator_error", { message: "internal error" });
       }
       // One structured line per request; path only, never query or bodies.
       logLine({

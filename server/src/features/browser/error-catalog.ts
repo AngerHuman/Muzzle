@@ -268,7 +268,15 @@ export const NAVIGATOR_ERROR_CODE_MAP: Readonly<Record<NavigatorErrorCode, Brows
  * to `navigator_error` — identical to the pre-CR22 flat-Record lookup.
  */
 export function lookupNavigatorHubCode(code: string): BrowserErrorCode | undefined {
-  return (NAVIGATOR_ERROR_CODE_MAP as Readonly<Record<string, BrowserErrorCode>>)[code];
+  // Own-property lookup: indexing a plain object with an arbitrary string
+  // returns INHERITED values for names like "__proto__", "constructor" or
+  // "toString" instead of undefined, so those transport codes would escape
+  // the fail-closed guarantee (an object-valued code and an empty message).
+  // Object.hasOwn keeps every non-member — inherited names included — on the
+  // undefined path to navigator_error.
+  return Object.hasOwn(NAVIGATOR_ERROR_CODE_MAP, code)
+    ? NAVIGATOR_ERROR_CODE_MAP[code as NavigatorErrorCode]
+    : undefined;
 }
 
 /**

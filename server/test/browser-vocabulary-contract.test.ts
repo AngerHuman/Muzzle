@@ -8,6 +8,7 @@ import {
 import {
   BROWSER_ERROR_MESSAGES,
   BrowserServiceError,
+  lookupNavigatorHubCode,
   NAVIGATOR_ERROR_CODE_MAP,
 } from "../src/features/browser/error-catalog";
 import { NavigatorError } from "../src/features/browser/navigator-client";
@@ -119,6 +120,29 @@ describe("browser error-code vocabulary (SSOT-08)", () => {
     );
     expect(asBrowserServiceError(new Error("boom")).code).toBe("navigator_error");
     expect(asBrowserServiceError("nope").code).toBe("navigator_error");
+  });
+
+  test("inherited-property names fail closed instead of returning prototype values (CR22-01 follow-up)", () => {
+    // The wire supplies arbitrary record.error strings; a plain object index
+    // returns Object.prototype members for these names instead of undefined,
+    // which produced an object-valued code and an empty message rather than
+    // failing closed to navigator_error.
+    for (const code of ["__proto__", "constructor", "toString", "hasOwnProperty", "valueOf"]) {
+      expect(lookupNavigatorHubCode(code)).toBeUndefined();
+      const mapped = asBrowserServiceError(new NavigatorError("raw", 500, code));
+      expect(mapped.code).toBe("navigator_error");
+      expect(mapped.message).toBe(BROWSER_ERROR_MESSAGES.navigator_error);
+    }
+    // Ordinary Hub-side transport codes keep failing closed too.
+    for (const code of ["aborted", "http_500", "insecure_transport"]) {
+      expect(lookupNavigatorHubCode(code)).toBeUndefined();
+      expect(asBrowserServiceError(new NavigatorError("raw", 500, code)).code).toBe(
+        "navigator_error",
+      );
+    }
+    // Vocabulary members still resolve to their mapped Hub codes.
+    expect(lookupNavigatorHubCode("timeout")).toBe("navigator_timeout");
+    expect(lookupNavigatorHubCode("unknown_session")).toBe("session_not_found");
   });
 
   test("a BrowserServiceError passes through untouched", () => {
