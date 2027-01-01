@@ -4,17 +4,17 @@
  * and an inputSchema DERIVED from its own @muzzle/validator DTO
  * (Dto.toJsonSchema — one source of truth for the advertised shape and the
  * validation boundary, replacing the deleted schema-contract.ts registry).
- * The suite pins the emitted schemas against the captured pre-CR16-12
- * canonical snapshot (emitted-schemas.fixture.ts, with the approved
- * intentional diffs patched in) and proves the advertised schema still
+ * The suite pins the emitted schemas against the golden snapshot
+ * (test/emitted-schemas.fixture.ts) and proves the advertised schema still
  * agrees with DTO behavior — required keys, accepted properties, unknown-key
  * policy, numeric bounds and the documented clamp/reject leniencies.
  */
 import { describe, expect, test } from "bun:test";
-import { MAX_CLICK_COORD, MAX_SNAPSHOT_DEPTH } from "@muzzle/protocol/browser-dto";
+import { MAX_SNAPSHOT_DEPTH } from "@muzzle/protocol/browser-dto";
 import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
 import { MAX_LIST_ENTRIES } from "@muzzle/protocol/vocabulary";
 import { type CompileOptions, collectSchemaMetadata, type ValidatorClass } from "@muzzle/validator";
+import { BASE_EMITTED_SCHEMAS } from "../../test/emitted-schemas.fixture";
 import {
   ActDto,
   BROWSER_TOOLS,
@@ -28,7 +28,6 @@ import {
   SessionIdDto,
   SnapshotDto,
 } from "./browser";
-import { BASE_EMITTED_SCHEMAS } from "./emitted-schemas.fixture";
 import { Tool } from "./index";
 import { InjectInputDto, InjectSecretTool } from "./inject";
 import { ListPagingDto, ListSecretsTool } from "./list";
@@ -400,11 +399,10 @@ describe("emitted-schema parity (CR16-12: Dto.toJsonSchema vs DTO behavior)", ()
     }
   });
 
-  test("the emitted schemas match the captured pre-CR16-12 canonical snapshot", () => {
+  test("the emitted schemas match the golden snapshot", () => {
     for (const name of TOOL_NAMES) {
       const emitted = canonicalize(PARITY[name].dto.toJsonSchema());
-      const fixture = canonicalize(structuredClone(BASE_EMITTED_SCHEMAS[name]));
-      applyApprovedDiffs(name, fixture as Record<string, unknown>);
+      const fixture = canonicalize(BASE_EMITTED_SCHEMAS[name]);
       expect(emitted, name).toEqual(fixture);
     }
   });
@@ -805,37 +803,4 @@ function canonicalize(value: unknown): unknown {
     return out;
   }
   return value;
-}
-
-/**
- * Approved intentional diffs between the emitted schemas and the captured
- * pre-CR16-12 snapshot, applied to the fixture copy before comparison.
- */
-const APPROVED_DIFFS: Record<string, (schema: Record<string, unknown>) => void> = {
-  // The emitter derives the coordinate bounds on browser_act's top-level x/y
-  // and batch-item x/y from the DTO's @Min(0)/@Max(MAX_CLICK_COORD) — the old
-  // hand-written schema omitted them there. The DTO always rejected
-  // out-of-range coordinates, so advertising the bounds only makes the schema
-  // more accurate (also documented in ActDto's @JsonSchema note).
-  browser_act: (schema) => {
-    const properties = schema.properties as Record<string, Record<string, unknown>>;
-    for (const key of ["x", "y"]) {
-      const prop = properties[key];
-      if (prop === undefined) continue;
-      prop.minimum = 0;
-      prop.maximum = MAX_CLICK_COORD;
-    }
-    const items = properties.actions?.items as Record<string, unknown> | undefined;
-    const itemProperties = items?.properties as Record<string, Record<string, unknown>> | undefined;
-    for (const key of ["x", "y"]) {
-      const prop = itemProperties?.[key];
-      if (prop === undefined) continue;
-      prop.minimum = 0;
-      prop.maximum = MAX_CLICK_COORD;
-    }
-  },
-};
-
-function applyApprovedDiffs(name: ToolName, fixture: Record<string, unknown>): void {
-  APPROVED_DIFFS[name]?.(fixture);
 }

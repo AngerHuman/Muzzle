@@ -1,11 +1,13 @@
 /**
- * CR16-12 snapshot fixture: the canonical JSON of all 18 advertised
- * inputSchemas as they were owned by the deleted schema-contract.ts
- * registry (captured from the base branch before the emitter landed).
- * Keys are sorted recursively and `required` arrays are sorted (both are
- * sets semantically); catalog.test.ts compares the emitted
- * Dto.toJsonSchema() output against this fixture after the same
- * canonicalization, with the approved intentional diffs patched in.
+ * Golden snapshot of the current MCP tool schemas: the canonical JSON of
+ * all 18 advertised inputSchemas as emitted by Dto.toJsonSchema(). Keys
+ * are sorted recursively and `required` arrays are sorted (both are sets
+ * semantically); catalog.test.ts compares the emitter output against this
+ * fixture after the same canonicalization. The browser_act x/y coordinate
+ * bounds (minimum 0, maximum 100000 — top-level and batch-item) are folded
+ * in here: the emitter derives them from the DTO's @Min/@Max, which always
+ * rejected out-of-range coordinates, so advertising them only makes the
+ * schema more accurate.
  */
 export const BASE_EMITTED_SCHEMAS: Record<string, unknown> = {
   browser_act: {
@@ -94,9 +96,13 @@ export const BASE_EMITTED_SCHEMAS: Record<string, unknown> = {
               type: "object",
             },
             x: {
+              maximum: 100000,
+              minimum: 0,
               type: "integer",
             },
             y: {
+              maximum: 100000,
+              minimum: 0,
               type: "integer",
             },
           },
@@ -201,10 +207,14 @@ export const BASE_EMITTED_SCHEMAS: Record<string, unknown> = {
       },
       x: {
         description: "Viewport pixel x for click_at (top-left origin); required for click_at only",
+        maximum: 100000,
+        minimum: 0,
         type: "integer",
       },
       y: {
         description: "Viewport pixel y for click_at (top-left origin); required for click_at only",
+        maximum: 100000,
+        minimum: 0,
         type: "integer",
       },
     },
