@@ -2964,6 +2964,29 @@ describe("0.9.3 inline visual feedback (Hub contour)", () => {
     expect(unchanged.result.screenshot).toBeUndefined();
   });
 
+  test("browser.navigate passes an explicit screenshotUnchanged: false through the wire (CR19-01)", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    // CR19-01 removed the === true normalization: an explicit false rides
+    // the op result (runtime consumers check === true; the exclave client's
+    // result DTO drops false via @OmitWhen, so the public result is
+    // unchanged). Pinned so a future re-normalization is a deliberate edit.
+    stack.navigator.navigateAnswer = {
+      ok: true,
+      url: "https://login.test/",
+      title: "Fake Title",
+      challenge: { detected: false, kind: null },
+      screenshotUnchanged: false,
+    };
+    const res = await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(res.result.screenshotUnchanged).toBe(false);
+    expect(res.result.screenshot).toBeUndefined();
+  });
+
   test("browser.act forwards includeScreenshot and records a click-initiated navigation host", async () => {
     const stack = await setupBrowserStack();
     const opened = await openSession(stack);

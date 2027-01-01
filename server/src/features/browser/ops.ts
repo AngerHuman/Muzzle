@@ -24,6 +24,7 @@
 import type { Database } from "bun:sqlite";
 import {
   BrowserProfileNameFieldsDto,
+  type BrowserSnapshotMode,
   normalizeSnapshotCompanion,
 } from "@muzzle/protocol/browser-dto";
 import { BROWSER_DIRECT_MEDIA_CAPABILITY } from "@muzzle/protocol/egress-policy";
@@ -56,7 +57,13 @@ import {
   NAVIGATOR_ERROR_CODE_MAP,
 } from "./error-catalog";
 import { preflightBrowserFill, resolveBrowserFill } from "./fill-policy";
-import { NavigatorError, type NavigatorFillSecret } from "./navigator-client";
+import {
+  NavigatorError,
+  type NavigatorFillSecret,
+  type NavigatorInlineScreenshot,
+  type NavigatorNavigateResult,
+  type NavigatorScreenshotOmittedReason,
+} from "./navigator-client";
 import { ArtifactObservation, BrowserAuditPolicy, BrowserResultObservation } from "./ops-audit";
 import {
   ActParamsDto,
@@ -235,6 +242,82 @@ export function urlHost(url: string): string | null {
   }
 }
 
+/** The result fields the 0.9.13 audit observation reads (metadata only). */
+interface ResultObservationFields {
+  snapshot?: string;
+  snapshotOmitted?: string;
+  snapshotModeEffective?: BrowserSnapshotMode;
+  screenshot?: NavigatorInlineScreenshot;
+  screenshotOmitted?: NavigatorScreenshotOmittedReason;
+  screenshotUnchanged?: boolean;
+}
+
+/** The opt-in capture flags a navigate/reload/act request carried. */
+interface CaptureRequest {
+  includeSnapshot?: boolean;
+  snapshotMode?: BrowserSnapshotMode;
+  includeScreenshot?: boolean;
+}
+
+/**
+ * 0.9.13: attach the metadata-only audit observation when a snapshot/
+ * screenshot capture was requested or rode the result — safe result
+ * telemetry only (attached flags, byte counts, omission reasons, effective
+ * mode, inline delivery), never snapshot text or imageBase64. Shared by
+ * browser.navigate / browser.reload / browser.act; `stripScreenshot` is
+ * the act fail-closed path (the post-action URL failed the host policy
+ * check): the attached pixels are withheld from the wire and recorded as
+ * the "screenshot_failed" omission instead.
+ */
+function attachResultObservation(
+  outcome: OpOutcome,
+  result: ResultObservationFields,
+  requested: CaptureRequest,
+  stripScreenshot = false,
+): void {
+  const snapshotRequested = requested.includeSnapshot === true;
+  const screenshotRequested = requested.includeScreenshot === true;
+  const hasSnapshotResult = result.snapshot !== undefined || result.snapshotOmitted !== undefined;
+  const hasScreenshotResult =
+    result.screenshot !== undefined ||
+    result.screenshotOmitted !== undefined ||
+    result.screenshotUnchanged === true ||
+    stripScreenshot;
+  if (!snapshotRequested && !screenshotRequested && !hasSnapshotResult && !hasScreenshotResult) {
+    return;
+  }
+  outcome.audit = new BrowserResultObservation(
+    snapshotRequested || hasSnapshotResult
+      ? {
+          attached: result.snapshot !== undefined,
+          ...(result.snapshot !== undefined
+            ? { bytes: Buffer.byteLength(result.snapshot, "utf8") }
+            : {}),
+          ...(result.snapshotOmitted !== undefined ? { omitted: result.snapshotOmitted } : {}),
+          ...(snapshotRequested
+            ? { modeEffective: result.snapshotModeEffective ?? requested.snapshotMode ?? "full" }
+            : {}),
+          delivery: "inline",
+        }
+      : undefined,
+    screenshotRequested || hasScreenshotResult
+      ? {
+          attached: result.screenshot !== undefined && !stripScreenshot,
+          ...(result.screenshot !== undefined && !stripScreenshot
+            ? { bytes: result.screenshot.bytes }
+            : {}),
+          ...(stripScreenshot
+            ? { omitted: "screenshot_failed" }
+            : result.screenshotOmitted !== undefined
+              ? { omitted: result.screenshotOmitted }
+              : {}),
+          ...(result.screenshotUnchanged === true ? { unchanged: true } : {}),
+          delivery: "inline",
+        }
+      : undefined,
+  );
+}
+
 export function createBrowserOpsHandler(
   db: Database,
   config: ServerConfig,
@@ -293,19 +376,13 @@ function buildDisabledMethods(service: BrowserService | null): Record<BrowserMet
     const reason = ready && !ready.ok ? ready.reason : "disabled";
     return sendErr(ctx.conn, ctx.opId, "browser_disabled", { reason });
   };
-  return {
-    "browser.open": disabled,
-    "browser.navigate": disabled,
-    "browser.reload": disabled,
-    "browser.snapshot": disabled,
-    "browser.act": disabled,
-    "browser.fill_secret": disabled,
-    "browser.screenshot": disabled,
-    "browser.downloads": disabled,
-    "browser.close": disabled,
-    "browser.profiles.list": disabled,
-    "browser.profile.delete": disabled,
-  };
+  // Derived from the shared catalog (F13) instead of a hand-copied key
+  // list: a new browser.* method is fail-closed automatically, and the
+  // Record<BrowserMethod, …> annotation still pins the table to the union.
+  return Object.fromEntries(BROWSER_METHODS.map((method) => [method, disabled])) as Record<
+    BrowserMethod,
+    OpsHandlerFn
+  >;
 }
 
 function buildMethods(
@@ -330,6 +407,52 @@ function buildMethods(
       return sendErr(ctx.conn, ctx.opId, "session_terminated");
     }
     return sendServiceError(ctx.conn, ctx.opId, error);
+  };
+
+  /**
+   * The post-call pipeline browser.navigate and browser.reload share (the
+   * handlers differ only in the params DTO, the navigate-only URL
+   * preflight and the navigator call itself, which rides in as `call`):
+   * the fail-closed final-URL re-check — a non-HTTPS or unparseable target
+   * after redirects CLEARS the cached host (no fallback that would fail
+   * open; port membership and the SSRF/public-IP rule stay with the
+   * exclave policy dialer on every egress CONNECT) — then
+   * recordNavigation, the direct-media download gate (a client without
+   * the capability cannot fetch the bytes over the direct :9444 media
+   * path, so a descriptor in the answer fails the op explicitly), the wire
+   * result and the 0.9.13 audit observation. The wire result omits the
+   * internal fields: the ok envelope owns `ok` and `snapshotModeEffective`
+   * is audit telemetry only (Round-5 finding 9 httpStatus, the SpeedUp
+   * Phase 2 snapshot pass-through and the 0.9.3 inline screenshot — whose
+   * base64 never reaches logs or audit rows — ride through as answered).
+   */
+  const finishNavigationOp = async (
+    ctx: OpContext,
+    session: BrowserSession,
+    directMedia: boolean,
+    call: () => Promise<{ ok: boolean } & NavigatorNavigateResult>,
+    requested: CaptureRequest,
+  ): Promise<OpOutcome> => {
+    try {
+      const result = await call();
+      const finalHost = urlHost(result.url);
+      if (finalHost === null) {
+        service.touch(session, null);
+        return sendErr(ctx.conn, ctx.opId, "not_allowed", {
+          reason: "final_url_not_https",
+        });
+      }
+      service.recordNavigation(session, finalHost);
+      if (result.download !== undefined && !directMedia) {
+        return sendErr(ctx.conn, ctx.opId, "download_unsupported");
+      }
+      const { ok: _envelopeOk, snapshotModeEffective: _auditOnly, ...wire } = result;
+      const outcome = sendOk(ctx.conn, ctx.opId, wire);
+      attachResultObservation(outcome, result, requested);
+      return outcome;
+    } catch (error) {
+      return failOp(ctx, session, error);
+    }
   };
 
   return {
@@ -414,107 +537,20 @@ function buildMethods(
       // so the op fails explicitly instead of silently dropping it.
       const directMedia =
         ctx.conn.helloCapabilities?.includes(BROWSER_DIRECT_MEDIA_CAPABILITY) === true;
-      try {
-        // SpeedUp Phase 2: optional waitUntil (default "load" navigator-side,
-        // backward-compatible) and opt-in includeSnapshot ride the request;
-        // 0.9.2: snapshotMode compacts the included capture; 0.9.3:
-        // includeScreenshot requests the bounded inline JPEG.
-        const result = await service.navigator.navigate(sessionId, url, {
-          ...(waitUntil !== undefined ? { waitUntil } : {}),
-          ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
-          ...(snapshotMode !== undefined ? { snapshotMode } : {}),
-          ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
-          signal: ctx.signal,
-        });
-        // The final URL after redirects must be a well-formed HTTPS URL. No
-        // host allowlist and no port check is enforced on redirect targets —
-        // a redirect to another host or port is followed, and every egress
-        // CONNECT it triggers still passes the exclave policy dialer (port
-        // 443 + SSRF/public-IP, single owner). Fail-closed: a non-HTTPS or
-        // unparseable final URL CLEARS the cached host (no fallback that
-        // would fail open).
-        const finalHost = urlHost(result.url);
-        if (finalHost === null) {
-          service.touch(gate.session, null);
-          return sendErr(ctx.conn, ctx.opId, "not_allowed", {
-            reason: "final_url_not_https",
-          });
-        }
-        service.recordNavigation(gate.session, finalHost);
-        if (result.download !== undefined && !directMedia) {
-          return sendErr(ctx.conn, ctx.opId, "download_unsupported");
-        }
-        const outcome = sendOk(ctx.conn, ctx.opId, {
-          url: result.url,
-          title: result.title,
-          challenge: result.challenge,
-          // Round-5 finding 9: surface the HTTP status so the agent can
-          // distinguish an error page (4xx/5xx) from a normal page.
-          ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
-          // SpeedUp Phase 2: opt-in includeSnapshot pass-through — the
-          // bounded snapshot or its structured omission reason.
-          ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
-          ...(result.snapshotOmitted !== undefined
-            ? { snapshotOmitted: result.snapshotOmitted }
-            : {}),
-          // 0.9.3: opt-in inline screenshot pass-through — the bounded
-          // inline JPEG, its structured omission reason, or the auto-mode
-          // dedup marker. The base64 rides the op result to the exclave;
-          // it NEVER reaches logs or audit rows (metadata only below).
-          ...(result.screenshot !== undefined ? { screenshot: result.screenshot } : {}),
-          ...(result.screenshotOmitted !== undefined
-            ? { screenshotOmitted: result.screenshotOmitted }
-            : {}),
-          ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
-          // Navigator file download support: metadata-only descriptor (never
-          // bytes) for direct-media clients.
-          ...(result.download !== undefined ? { download: result.download } : {}),
-        });
-        // 0.9.13: when a snapshot/screenshot capture was requested or rode
-        // the result, attach the metadata-only observation so the audit row
-        // records safe result telemetry — never snapshot text or imageBase64.
-        const snapshotRequested = includeSnapshot === true;
-        const screenshotRequested = includeScreenshot === true;
-        const hasSnapshotResult =
-          result.snapshot !== undefined || result.snapshotOmitted !== undefined;
-        const hasScreenshotResult =
-          result.screenshot !== undefined ||
-          result.screenshotOmitted !== undefined ||
-          result.screenshotUnchanged === true;
-        if (snapshotRequested || screenshotRequested || hasSnapshotResult || hasScreenshotResult) {
-          outcome.audit = new BrowserResultObservation(
-            snapshotRequested || hasSnapshotResult
-              ? {
-                  attached: result.snapshot !== undefined,
-                  ...(result.snapshot !== undefined
-                    ? { bytes: Buffer.byteLength(result.snapshot, "utf8") }
-                    : {}),
-                  ...(result.snapshotOmitted !== undefined
-                    ? { omitted: result.snapshotOmitted }
-                    : {}),
-                  ...(snapshotRequested
-                    ? { modeEffective: result.snapshotModeEffective ?? snapshotMode ?? "full" }
-                    : {}),
-                  delivery: "inline",
-                }
-              : undefined,
-            screenshotRequested || hasScreenshotResult
-              ? {
-                  attached: result.screenshot !== undefined,
-                  ...(result.screenshot !== undefined ? { bytes: result.screenshot.bytes } : {}),
-                  ...(result.screenshotOmitted !== undefined
-                    ? { omitted: result.screenshotOmitted }
-                    : {}),
-                  ...(result.screenshotUnchanged === true ? { unchanged: true } : {}),
-                  delivery: "inline",
-                }
-              : undefined,
-          );
-        }
-        return outcome;
-      } catch (error) {
-        return failOp(ctx, gate.session, error);
-      }
+      return finishNavigationOp(
+        ctx,
+        gate.session,
+        directMedia,
+        () =>
+          service.navigator.navigate(sessionId, url, {
+            ...(waitUntil !== undefined ? { waitUntil } : {}),
+            ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+            ...(snapshotMode !== undefined ? { snapshotMode } : {}),
+            ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
+            signal: ctx.signal,
+          }),
+        { includeSnapshot, snapshotMode, includeScreenshot },
+      );
     },
 
     "browser.reload": async (_db, ctx) => {
@@ -525,7 +561,8 @@ function buildMethods(
       // document — about:blank, about:srcdoc, data:, file:, http — is
       // refused with not_allowed BEFORE the reload) is enforced navigator-
       // side, which knows the live URL; the Hub re-checks the FINAL URL
-      // after the reload/redirects below, mirroring browser.navigate.
+      // after the reload/redirects in finishNavigationOp, mirroring
+      // browser.navigate.
       const params = ReloadParamsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
       // 0.9.7 companion normalization, same as navigate/act: a snapshotMode
@@ -540,94 +577,20 @@ function buildMethods(
       // descriptor in the answer fails the op explicitly.
       const directMedia =
         ctx.conn.helloCapabilities?.includes(BROWSER_DIRECT_MEDIA_CAPABILITY) === true;
-      try {
-        const result = await service.navigator.reload(sessionId, {
-          ...(waitUntil !== undefined ? { waitUntil } : {}),
-          ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
-          ...(snapshotMode !== undefined ? { snapshotMode } : {}),
-          ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
-          signal: ctx.signal,
-        });
-        // The final URL after the reload/redirects must be a well-formed
-        // HTTPS URL — the same fail-closed post-check browser.navigate runs
-        // (a reload can land on a redirected non-HTTPS target). A non-HTTPS
-        // or unparseable final URL CLEARS the cached host (no fallback that
-        // would fail open).
-        const finalHost = urlHost(result.url);
-        if (finalHost === null) {
-          service.touch(gate.session, null);
-          return sendErr(ctx.conn, ctx.opId, "not_allowed", {
-            reason: "final_url_not_https",
-          });
-        }
-        service.recordNavigation(gate.session, finalHost);
-        if (result.download !== undefined && !directMedia) {
-          return sendErr(ctx.conn, ctx.opId, "download_unsupported");
-        }
-        // NavigateResult-shaped pass-through, same fields as browser.navigate.
-        const outcome = sendOk(ctx.conn, ctx.opId, {
-          url: result.url,
-          title: result.title,
-          challenge: result.challenge,
-          ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
-          ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
-          ...(result.snapshotOmitted !== undefined
-            ? { snapshotOmitted: result.snapshotOmitted }
-            : {}),
-          ...(result.screenshot !== undefined ? { screenshot: result.screenshot } : {}),
-          ...(result.screenshotOmitted !== undefined
-            ? { screenshotOmitted: result.screenshotOmitted }
-            : {}),
-          ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
-          // Navigator file download support: metadata-only descriptor (never
-          // bytes) for direct-media clients.
-          ...(result.download !== undefined ? { download: result.download } : {}),
-        });
-        // 0.9.13: when a snapshot/screenshot capture was requested or rode
-        // the result, attach the metadata-only observation so the audit row
-        // records safe result telemetry — never snapshot text or imageBase64.
-        const snapshotRequested = includeSnapshot === true;
-        const screenshotRequested = includeScreenshot === true;
-        const hasSnapshotResult =
-          result.snapshot !== undefined || result.snapshotOmitted !== undefined;
-        const hasScreenshotResult =
-          result.screenshot !== undefined ||
-          result.screenshotOmitted !== undefined ||
-          result.screenshotUnchanged === true;
-        if (snapshotRequested || screenshotRequested || hasSnapshotResult || hasScreenshotResult) {
-          outcome.audit = new BrowserResultObservation(
-            snapshotRequested || hasSnapshotResult
-              ? {
-                  attached: result.snapshot !== undefined,
-                  ...(result.snapshot !== undefined
-                    ? { bytes: Buffer.byteLength(result.snapshot, "utf8") }
-                    : {}),
-                  ...(result.snapshotOmitted !== undefined
-                    ? { omitted: result.snapshotOmitted }
-                    : {}),
-                  ...(snapshotRequested
-                    ? { modeEffective: result.snapshotModeEffective ?? snapshotMode ?? "full" }
-                    : {}),
-                  delivery: "inline",
-                }
-              : undefined,
-            screenshotRequested || hasScreenshotResult
-              ? {
-                  attached: result.screenshot !== undefined,
-                  ...(result.screenshot !== undefined ? { bytes: result.screenshot.bytes } : {}),
-                  ...(result.screenshotOmitted !== undefined
-                    ? { omitted: result.screenshotOmitted }
-                    : {}),
-                  ...(result.screenshotUnchanged === true ? { unchanged: true } : {}),
-                  delivery: "inline",
-                }
-              : undefined,
-          );
-        }
-        return outcome;
-      } catch (error) {
-        return failOp(ctx, gate.session, error);
-      }
+      return finishNavigationOp(
+        ctx,
+        gate.session,
+        directMedia,
+        () =>
+          service.navigator.reload(sessionId, {
+            ...(waitUntil !== undefined ? { waitUntil } : {}),
+            ...(includeSnapshot !== undefined ? { includeSnapshot } : {}),
+            ...(snapshotMode !== undefined ? { snapshotMode } : {}),
+            ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
+            signal: ctx.signal,
+          }),
+        { includeSnapshot, snapshotMode, includeScreenshot },
+      );
     },
 
     "browser.snapshot": async (_db, ctx) => {
@@ -767,80 +730,31 @@ function buildMethods(
         // early) — passed through as a successful op result so the agent
         // sees exactly which item failed and why; single-action failures
         // still throw navigator-side and answer a coded op error below.
+        // The wire result spreads the validated answer minus the internal
+        // snapshotModeEffective (audit telemetry only); the screenshot
+        // fields are rebuilt fail-closed — stripScreenshot withholds the
+        // pixels and answers the "screenshot_failed" omission instead.
+        const {
+          snapshotModeEffective: _auditOnly,
+          screenshot,
+          screenshotOmitted,
+          ...wire
+        } = result;
         const outcome = sendOk(ctx.conn, ctx.opId, {
-          ok: result.ok,
-          url: result.url,
-          title: result.title,
-          urlChanged: result.urlChanged,
-          ...(result.actions !== undefined ? { actions: result.actions } : {}),
-          ...(result.stoppedReason !== undefined ? { stoppedReason: result.stoppedReason } : {}),
-          ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
-          ...(result.snapshotOmitted !== undefined
-            ? { snapshotOmitted: result.snapshotOmitted }
-            : {}),
-          // 0.9.3: inline screenshot pass-through (stripped fail-closed when
-          // the post-action URL failed the host policy check).
-          ...(result.screenshot !== undefined && !stripScreenshot
-            ? { screenshot: result.screenshot }
-            : {}),
+          ...wire,
+          ...(screenshot !== undefined && !stripScreenshot ? { screenshot } : {}),
           ...(stripScreenshot
             ? { screenshotOmitted: "screenshot_failed" }
-            : result.screenshotOmitted !== undefined
-              ? { screenshotOmitted: result.screenshotOmitted }
+            : screenshotOmitted !== undefined
+              ? { screenshotOmitted }
               : {}),
-          ...(result.screenshotUnchanged === true ? { screenshotUnchanged: true } : {}),
-          // Navigator file download support: metadata-only descriptor (never
-          // bytes) for direct-media clients.
-          ...(result.download !== undefined ? { download: result.download } : {}),
         });
-        // 0.9.13: when a snapshot/screenshot capture was requested or rode
-        // the result, attach the metadata-only observation so the audit row
-        // records safe result telemetry — never snapshot text or imageBase64.
-        // The fail-closed stripScreenshot path is recorded as the
-        // "screenshot_failed" omission reason.
-        const snapshotRequested = includeSnapshot === true;
-        const screenshotRequested = includeScreenshot === true;
-        const hasSnapshotResult =
-          result.snapshot !== undefined || result.snapshotOmitted !== undefined;
-        const hasScreenshotResult =
-          result.screenshot !== undefined ||
-          result.screenshotOmitted !== undefined ||
-          result.screenshotUnchanged === true ||
-          stripScreenshot;
-        if (snapshotRequested || screenshotRequested || hasSnapshotResult || hasScreenshotResult) {
-          outcome.audit = new BrowserResultObservation(
-            snapshotRequested || hasSnapshotResult
-              ? {
-                  attached: result.snapshot !== undefined,
-                  ...(result.snapshot !== undefined
-                    ? { bytes: Buffer.byteLength(result.snapshot, "utf8") }
-                    : {}),
-                  ...(result.snapshotOmitted !== undefined
-                    ? { omitted: result.snapshotOmitted }
-                    : {}),
-                  ...(snapshotRequested
-                    ? { modeEffective: result.snapshotModeEffective ?? snapshotMode ?? "full" }
-                    : {}),
-                  delivery: "inline",
-                }
-              : undefined,
-            screenshotRequested || hasScreenshotResult
-              ? {
-                  attached: result.screenshot !== undefined && !stripScreenshot,
-                  ...(result.screenshot !== undefined && !stripScreenshot
-                    ? { bytes: result.screenshot.bytes }
-                    : {}),
-                  ...(stripScreenshot
-                    ? { omitted: "screenshot_failed" }
-                    : result.screenshotOmitted !== undefined
-                      ? { omitted: result.screenshotOmitted }
-                      : {}),
-                  ...(result.screenshotUnchanged === true ? { unchanged: true } : {}),
-                  delivery: "inline",
-                }
-              : undefined,
-          );
-        }
+        attachResultObservation(
+          outcome,
+          result,
+          { includeSnapshot, snapshotMode, includeScreenshot },
+          stripScreenshot,
+        );
         return outcome;
       } catch (error) {
         return failOp(ctx, gate.session, error);
