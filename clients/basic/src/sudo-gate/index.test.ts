@@ -389,10 +389,9 @@ function probeCalls(exec: ExecFn): string[][] {
 }
 
 /**
- * [PROPOSED, counted in budget] CR16-09: stage the candidate agent binary at
- * `homeBinary(paths)` with the standard "binary-v2" bytes — the three-line
- * prelude repeated across the download tests. Tests that stage different
- * bytes or extra files keep their handwritten setup.
+ * Stage the candidate agent binary at `homeBinary(paths)` with the standard
+ * "binary-v2" bytes — the prelude repeated across the download tests. Tests
+ * that stage different bytes or extra files keep their handwritten setup.
  */
 function stagedTarget(paths: SudoGatePaths): string {
   const target = homeBinary(paths);
@@ -402,9 +401,9 @@ function stagedTarget(paths: SudoGatePaths): string {
 }
 
 /**
- * [PROPOSED, counted in budget] CR16-09: the standard download-flow deps —
- * the host `paths`, root uid, `CONFIG`, the candidate `binaryPath`, a
- * root-owned stat and a log capturing into `lines` (a no-op when omitted).
+ * The standard download-flow deps — the host `paths`, root uid, `CONFIG`,
+ * the candidate `binaryPath`, a root-owned stat and a log capturing into
+ * `lines` (a no-op when omitted).
  * Call sites spread this first and then add the seams that vary (`exec`,
  * `fetch`, `mintDownloadToken`, `exists`, or a deliberately different
  * `config`/`stat`/`getuid`/`log`), which win over the standard values, so
