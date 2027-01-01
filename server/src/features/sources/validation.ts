@@ -230,19 +230,19 @@ export function validateSourceCreate(body: Record<string, unknown>): ValidatedSo
 
   const baseUrl = parseBaseUrlFor(spec, kind, body.baseUrl);
   const { config, credentialRef } = parseConfigFor(spec, kind, body.config);
-  const refresh = { mode: dto.refresh.mode, ttlMs: dto.refresh.ttlMs ?? null };
 
+  // Validated fields pass through unchanged except those re-derived above
+  // (kind/baseUrl/config/credentialRef) and the `refresh` object, which is
+  // renamed to the refreshMode/refreshTtlMs pair below.
+  const { refresh, kind: _kind, baseUrl: _baseUrl, config: _config, ...passThrough } = dto;
   return {
-    name: dto.name,
+    ...passThrough,
     kind,
     baseUrl,
     config,
     credentialRef,
     refreshMode: refresh.mode,
-    refreshTtlMs: refresh.ttlMs,
-    maxConcurrent: dto.maxConcurrent,
-    defaultModes: dto.defaultModes,
-    enabled: dto.enabled,
+    refreshTtlMs: refresh.ttlMs ?? null,
   };
 }
 
@@ -264,9 +264,13 @@ export function validateSourcePatch(
   }
 
   const dto = parseDtoPartial(SourceCreateBaseDto, body);
-  const patch: ValidatedSourcePatch = {};
-  if (dto.name !== undefined) patch.name = dto.name;
 
+  // Validated fields pass through with their presence semantics (absent keys
+  // stay absent); like `name`/`enabled`, a default-modes update needs no
+  // config schema, so an undrivable row stays patchable. `refresh` is renamed
+  // and `baseUrl`/`config` are re-derived below, so those three are excluded.
+  const { refresh, baseUrl: _baseUrl, config: _config, ...passThrough } = dto;
+  const patch: ValidatedSourcePatch = { ...passThrough };
   if ("baseUrl" in body) {
     patch.baseUrl = parseBaseUrlFor(spec, kind, body.baseUrl);
   }
@@ -275,14 +279,9 @@ export function validateSourcePatch(
     patch.config = config;
     patch.credentialRef = credentialRef;
   }
-  if (dto.refresh !== undefined) {
-    patch.refreshMode = dto.refresh.mode;
-    patch.refreshTtlMs = dto.refresh.ttlMs ?? null;
+  if (refresh !== undefined) {
+    patch.refreshMode = refresh.mode;
+    patch.refreshTtlMs = refresh.ttlMs ?? null;
   }
-  if (dto.maxConcurrent !== undefined) patch.maxConcurrent = dto.maxConcurrent;
-  // Like `name` and `enabled`: a default-modes update needs no config schema,
-  // so a row whose kind this build cannot drive stays patchable.
-  if (dto.defaultModes !== undefined) patch.defaultModes = dto.defaultModes;
-  if (dto.enabled !== undefined) patch.enabled = dto.enabled;
   return patch;
 }

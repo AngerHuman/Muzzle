@@ -454,13 +454,12 @@ export function parseRequestsQuery(query: URLSearchParams): SudoRequestsQuery {
   const parsed = result.value;
 
   const beforeParam = query.get("before");
+  // Validated value passes through; only derived `before`/defaulted `limit` are added.
   return {
-    ...(parsed.exclaveId !== undefined ? { exclaveId: parsed.exclaveId } : {}),
-    ...(parsed.status !== undefined ? { status: parsed.status } : {}),
+    ...parsed,
     ...(beforeParam !== null && beforeParam !== ""
       ? { before: parseBeforeCursor(beforeParam) }
       : {}),
-    ...(parsed.requestId !== undefined ? { requestId: parsed.requestId } : {}),
     limit: parsed.limit ?? DEFAULT_REQUESTS_LIMIT,
   };
 }

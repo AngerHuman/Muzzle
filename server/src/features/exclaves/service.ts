@@ -158,12 +158,9 @@ function updateStateOf(row: ExclaveRow): ExclaveUpdateState {
     binarySha256: source.binarySha256,
   });
   if (!picked.ok) return {};
-  const state: ExclaveUpdateState = {};
-  if (picked.value.stagedVersion !== undefined) state.stagedVersion = picked.value.stagedVersion;
-  if (picked.value.updateStatus !== undefined) state.updateStatus = picked.value.updateStatus;
-  if (picked.value.updateError !== undefined) state.updateError = picked.value.updateError;
-  if (picked.value.binarySha256 !== undefined) state.binarySha256 = picked.value.binarySha256;
-  return state;
+  // The validated value already is the exact ExclaveUpdateState shape: the
+  // validator omits absent optional fields, so it passes through as-is.
+  return picked.value;
 }
 
 export function toExclaveRecord(
