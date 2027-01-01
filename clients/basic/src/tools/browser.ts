@@ -921,7 +921,7 @@ export class BrowserActTool extends BrowserTool<ActDto, unknown> {
   description =
     "Perform one whitelisted action on a browser session — click/fill/type/press on a snapshot ref from browser_snapshot, click_at at viewport pixel coordinates, or drag from one endpoint to another — or a batch of 1-16 actions via actions[] in one round-trip. " +
     'Example: {action: "click", ref: "e12"}; drag: {action: "drag", from: {ref: "e3"}, to: {x: 400, y: 300}, steps: 12}; batch: {actions: [{action: "fill", ref: "e3", text: "alice"}, {action: "press", ref: "e3", key: "Enter"}]}. ' +
-    "No arbitrary selectors or JavaScript evaluation; complete anti-bot challenges yourself (e.g. click the Turnstile checkbox) — there is no human-takeover flow. " +
+    "No arbitrary selectors or JavaScript evaluation; complete anti-bot challenges yourself (e.g. click the Turnstile checkbox), or request an operator takeover with browser_request_takeover — the operator completes the challenge in the live view. " +
     "Returns {ok, url, title, urlChanged} plus per-action statuses in batch mode; a stale ref fails fast with act_target_unresolvable (take a fresh browser_snapshot and retry). " +
     "Prefer ref clicks; use click_at only for elements rendered but absent from the aria snapshot (e.g. shadow-DOM challenge widgets) — read its position from a browser_screenshot. " +
     "drag takes from/to endpoint objects, each exactly one of {ref} (preferred) or {x, y} viewport pixels read from a browser_screenshot for canvas/closed shadow-DOM content, plus an optional steps hint (1-64, default 8); drag forbids top-level ref/text/key/x/y and every other action forbids from/to/steps. After a stale ref or a drag timeout, take a fresh browser_snapshot before retrying. " +
@@ -974,8 +974,10 @@ export class BrowserActTool extends BrowserTool<ActDto, unknown> {
  * the session's live host, and sends only the username/password fields to the
  * navigator. Values are never
  * returned — only the list of filled field names plus a status. Secrets
- * carrying MFA/TOTP material are refused with human_required; there is NO
- * human-takeover flow — anti-bot challenges are completed by the agent itself
+ * carrying MFA/TOTP material are refused with human_required — the agent
+ * cannot fill those itself; an operator can complete the challenge after a
+ * browser_request_takeover (the operator finishes it in the live view).
+ * Anti-bot challenges are otherwise completed by the agent itself
  * via browser_act on the snapshot refs.
  *
  * 0.10.0 PR 3: a secret whose row carries `require_approval = 1` is NOT
@@ -999,7 +1001,7 @@ export class BrowserFillSecretTool extends BrowserTool<FillSecretDto, unknown> {
     "Fill a login form from a vault secret addressed by its key name (secretKey); the Hub checks the secret's allowed_domains policy against the session's live host and fills matching username/password inputs — values are never returned. " +
     'Returns {filled: [field names], status}: "filled", "no_form" (no matching input on the page), or "challenge" (an anti-bot interstitial is showing — complete it with browser_act on the snapshot refs, then retry the fill). ' +
     "Optionally target a specific snapshot input with ref+field. " +
-    "Secrets carrying MFA/TOTP material are refused with human_required; challenges are completed by the agent itself via browser_act, never handed to a human. " +
+    "Secrets carrying MFA/TOTP material are refused with human_required — the agent cannot complete those itself; request an operator takeover with browser_request_takeover and the operator completes the challenge in the live view. Other challenges are completed by the agent itself via browser_act. " +
     "If the secret requires human approval, the tool waits briefly for a decision; when none arrives it returns a structured waiting_human result with the operationId — poll wait_for_operation with it; the approved fill executes on the Hub at claim time and returns the same value-free {filled, status} shape.";
   inputSchema = FillSecretDto.toJsonSchema();
   protected readonly inputDto = FillSecretDto;
@@ -1199,7 +1201,9 @@ export class BrowserRequestTakeoverTool extends BrowserTool<
  * the injected password rendered in plain text (a Show-password toggle or
  * page JS copying the value into visible text) and refuses the screenshot
  * with `screenshot_blocked_sensitive` until the password is hidden or the
- * page navigates away. There is no human-takeover flow.
+ * page navigates away. An operator can also take over the session
+ * (browser_request_takeover) — the live view applies the same suppression,
+ * so no pixel channel leaks the password either way.
  */
 export class BrowserScreenshotTool extends BrowserTool<SessionIdDto, unknown> {
   name = "browser_screenshot";

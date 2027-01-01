@@ -20,6 +20,7 @@ import { Topbar } from "./components/Topbar";
 import { useTheme } from "./hooks/useTheme";
 import { LogoMark } from "./icons";
 import { ApprovalsPage } from "./pages/ApprovalsPage";
+import { BrowserPage } from "./pages/BrowserPage";
 import { ExclavesPage } from "./pages/ExclavesPage";
 import { LoginPage } from "./pages/LoginPage";
 import { LogsPage } from "./pages/LogsPage";
@@ -366,6 +367,8 @@ export function App() {
                   <LogsPage />
                 ) : shellRoute === "/approvals" ? (
                   <ApprovalsPage notify={notify} />
+                ) : shellRoute === "/browser" ? (
+                  <BrowserPage notify={notify} />
                 ) : (
                   <ExclavesPage notify={notify} mockApi={mockApi} />
                 )}

@@ -20,6 +20,11 @@
  * TcpApi, which waits for the first READY before answering — unit-tested in
  * clients/basic/src/api).
  *
+ * The suite also covers the HITP Phase 1 operator-takeover scenario (agent
+ * browser.request_takeover -> operator live view/control -> release ->
+ * operation consumed -> recording suppression -> zero-leak; see the HITP
+ * test block at the end of this file).
+ *
  * Run from the repo root: bun run test:e2e:browser
  *
  * Env overrides:
@@ -42,12 +47,14 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { decodeLiveFrame } from "@muzzle/protocol/browser-dto";
 import {
   BROWSER_DIRECT_MEDIA_CAPABILITY,
   type DownloadArtifactDescriptor,
   type EgressGrant,
   type MediaArtifactDescriptor,
 } from "@muzzle/protocol/egress-policy";
+import { OPERATIONS_CAPABILITY } from "@muzzle/protocol/operations";
 import { fetchArtifactBytes, fetchArtifactRangeBytes } from "../clients/basic/src/egress/manager";
 import { errCodeOp, errOp, okOp, op, setAuditSink, snapshotText } from "./browser/ops";
 import {
@@ -90,6 +97,7 @@ import {
   createLoginSecret,
   createWrongLoginSecret,
   type ExclaveCredentials,
+  getHubToken,
   hubApi,
   mintExclave,
   type OpReply,
@@ -2667,5 +2675,732 @@ test("F05c: a safe read-only op retried with the same idempotencyKey after a sho
     expect(typeof retry.result?.snapshot).toBe("string");
   } finally {
     await op(ctx.conn, "browser.close", { sessionId });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// HITP Phase 1 PR 5: the full human-takeover scenario. Manual-only like the
+// rest of this compose suite - run with `bun run test:e2e:browser` from the
+// repo root (NOT part of the default release-gating `bun run test:e2e`).
+//
+// The scenario runs on DEDICATED sessions opened through a dedicated
+// operations-capable exclave connection, so the shared suite session and the
+// other tests are never disturbed:
+//
+//   A. agent browser.request_takeover -> a waiting_human browser.takeover
+//      operation; the operator sessions list shows takeover "requested" with
+//      the reason; the operator mints a live ticket and authenticates the
+//      live WS as a viewer (auth_ok + binary live frames whose 12-byte header
+//      is parsed with the production codec, every frame acked for the credit
+//      backpressure); the operator claims the exclusive lease (a second claim
+//      conflicts 409), reconnects with a FRESH ticket + the leaseId and is
+//      authenticated as the controller; operator input (mouse_move + click at
+//      the /coords closed-shadow widget center) drives the page while every
+//      session-scoped agent op fails takeover_active; the operator releases,
+//      the controller is pushed takeover_state "none", and the agent consumes
+//      the operation the way wait_for_operation does (operations.wait ->
+//      ready, operations.claim -> browser.takeover, operations.get ->
+//      consumed), after which browser.snapshot succeeds again and shows the
+//      operator's click landed.
+//   B. password masking: on /inline the agent arms a password via
+//      fill_secret, then the operator drives the reveal PURELY through WS
+//      input (click to reset focus, Tab to the username field, insert_text
+//      sentinel, Tab to the Show-password toggle, Enter) -> the Hub answers
+//      frame_suppressed reason "sensitive" as a JSON control frame with ZERO
+//      pixel bytes; hiding the password again resumes binary frames.
+//   C. recording suppression: a recordVideo session that suffers a takeover
+//      claim closes with NO recording descriptor (fail-closed discard, proven
+//      non-vacuous against a positive-control session on the same connection,
+//      which advertises browser_direct_media_v1).
+//   D. zero-leak: the op audit trail (ctx.opResponses) and every service log
+//      are scanned for the lease ids, live tickets, the typed sentinel text
+//      and the coordinate sentinels of this scenario.
+//
+// Leak-scan note (deliberate, pinned by the backend contract): the lease id
+// IS whitelisted metadata of the Hub's "session.takeover" lifecycle log line
+// (server/test/browser-takeover.test.ts pins the whitelist - "NEVER input,
+// pixels, coordinates, typed text, tickets or secrets"). D1 therefore
+// asserts the lease id appears in the Hub log ONLY on "session.takeover"
+// lines and nowhere else, and nowhere at all in the agent audit trail or the
+// navigator/exclave/target logs. Tickets, typed text and coordinates must
+// appear nowhere at all.
+// ---------------------------------------------------------------------------
+
+/** Typed-text canary the operator inserts through the live WS in scenario B. */
+const HITP_TYPED_SENTINEL = "hitp-type-sentinel-7f3a";
+/** Coordinate canary the operator moves through the live WS in scenario A. */
+const HITP_COORD_SENTINEL = { x: 641, y: 373 } as const;
+/** The /coords closed-shadow widget center on the default viewport. */
+const HITP_COORDS_WIDGET_CENTER = { x: 350, y: 175 } as const;
+
+/**
+ * Bun's WebSocket client accepts a headers option that the DOM lib
+ * constructor type does not model (bun-types defers to lib.dom when the DOM
+ * lib loads, and this workspace's tsconfig includes it). The cast is the
+ * documented Bun client signature, nothing else.
+ */
+type HitpWsCtor = new (url: string, options: { headers: Record<string, string> }) => WebSocket;
+const HITP_WS_CTOR = WebSocket as unknown as HitpWsCtor;
+
+/** One parsed binary live frame (the production 12-byte header codec). */
+interface HitpBinaryFrame {
+  seq: number;
+  width: number;
+  height: number;
+  jpegBytes: number;
+  /** The first two JPEG bytes, hex - the SOI marker must be ffd8. */
+  jpegMagic: string;
+}
+
+/** One received JSON control frame. */
+interface HitpJsonFrame {
+  raw: string;
+  payload: Record<string, unknown>;
+}
+
+/**
+ * The operator live-view WS client (ws://.../ws/browser/sessions/:id/live):
+ * authenticates with the single-use ticket as the FIRST frame, parses every
+ * binary frame with the production codec and returns the frame_ack credit for
+ * EVERY binary frame and frame_suppressed control frame (the relay allows
+ * only one unacked frame in flight).
+ */
+class HitpLiveWs {
+  private readonly ws: WebSocket;
+  private readonly opened: Promise<void>;
+  readonly jsonFrames: HitpJsonFrame[] = [];
+  readonly binaryFrames: HitpBinaryFrame[] = [];
+  readonly suppressedFrames: { seq: number; reason: unknown; raw: string }[] = [];
+  readonly decodeErrors: string[] = [];
+  acksSent = 0;
+  closeCode: number | null = null;
+
+  constructor(sessionId: string, ticket: string, leaseId?: string) {
+    const url = `${HUB.replace(/^http/, "ws")}/ws/browser/sessions/${sessionId}/live`;
+    this.ws = new HITP_WS_CTOR(url, {
+      headers: { authorization: `Bearer ${getHubToken()}` },
+    });
+    this.ws.binaryType = "arraybuffer";
+    this.opened = new Promise<void>((resolve, reject) => {
+      this.ws.addEventListener("open", () => {
+        // The auth frame must be the FIRST frame, within 5 s of the upgrade.
+        this.ws.send(
+          JSON.stringify({
+            type: "auth",
+            ticket,
+            ...(leaseId !== undefined ? { leaseId } : {}),
+          }),
+        );
+        resolve();
+      });
+      this.ws.addEventListener("error", () => {
+        reject(new Error("live WS failed before the open event"));
+      });
+    });
+    this.ws.addEventListener("message", (event) => this.onMessage(event));
+    this.ws.addEventListener("close", (event) => {
+      this.closeCode = event.code;
+    });
+  }
+
+  private onMessage(event: MessageEvent): void {
+    const data: unknown = event.data;
+    if (typeof data === "string") {
+      let payload: Record<string, unknown>;
+      try {
+        payload = JSON.parse(data) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      this.jsonFrames.push({ raw: data, payload });
+      if (payload.type === "frame_suppressed") {
+        const seq = Number(payload.seq);
+        this.suppressedFrames.push({ seq, reason: payload.reason, raw: data });
+        this.ack(seq);
+      }
+      return;
+    }
+    let bytes: Uint8Array | null = null;
+    if (data instanceof ArrayBuffer) {
+      bytes = new Uint8Array(data);
+    } else if (ArrayBuffer.isView(data)) {
+      bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    }
+    if (bytes === null) return;
+    try {
+      const frame = decodeLiveFrame(bytes);
+      this.binaryFrames.push({
+        seq: frame.header.seq,
+        width: frame.header.width,
+        height: frame.header.height,
+        jpegBytes: frame.jpeg.length,
+        jpegMagic: [frame.jpeg[0] ?? 0, frame.jpeg[1] ?? 0]
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join(""),
+      });
+      this.ack(frame.header.seq);
+    } catch (error) {
+      this.decodeErrors.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /** Returns the frame_ack credit for one outbound frame sequence. */
+  private ack(seq: number): void {
+    this.ws.send(JSON.stringify({ type: "frame_ack", seq }));
+    this.acksSent += 1;
+  }
+
+  async waitOpen(): Promise<void> {
+    await this.opened;
+  }
+
+  /** Sends one operator input event under the controller lease. */
+  sendInput(leaseId: string, event: Record<string, unknown>): void {
+    this.ws.send(JSON.stringify({ type: "input", leaseId, event }));
+  }
+
+  close(): void {
+    this.ws.close();
+  }
+
+  /** Polls the received JSON frames for one matching the predicate. */
+  async waitForJson(
+    predicate: (payload: Record<string, unknown>) => boolean,
+    timeoutMs: number,
+    label: string,
+  ): Promise<HitpJsonFrame> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const found = this.jsonFrames.find((f) => predicate(f.payload));
+      if (found !== undefined) return found;
+      if (Date.now() > deadline) {
+        throw new Error(
+          `timed out waiting for ${label}; got ${JSON.stringify(
+            this.jsonFrames.map((f) => f.payload),
+          ).slice(0, 400)}`,
+        );
+      }
+      await sleep(50);
+    }
+  }
+
+  /** Polls until at least minCount binary frames arrived; answers the last. */
+  async waitForBinary(
+    minCount: number,
+    timeoutMs: number,
+    label: string,
+  ): Promise<HitpBinaryFrame> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const last = this.binaryFrames[this.binaryFrames.length - 1];
+      if (this.binaryFrames.length >= minCount && last !== undefined) return last;
+      if (Date.now() > deadline) {
+        throw new Error(
+          `timed out waiting for ${label}; got ${this.binaryFrames.length} binary frames, ` +
+            `${this.suppressedFrames.length} suppressed, decode errors: ${this.decodeErrors.join("; ")}`,
+        );
+      }
+      await sleep(50);
+    }
+  }
+
+  /** Polls until a frame_suppressed control frame arrived; answers the last. */
+  async waitForSuppressed(
+    timeoutMs: number,
+    label: string,
+  ): Promise<{ seq: number; reason: unknown; raw: string }> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const last = this.suppressedFrames[this.suppressedFrames.length - 1];
+      if (last !== undefined) return last;
+      if (Date.now() > deadline) {
+        throw new Error(
+          `timed out waiting for ${label}; got ${this.binaryFrames.length} binary frames ` +
+            `and ${this.jsonFrames.length} JSON frames`,
+        );
+      }
+      await sleep(50);
+    }
+  }
+}
+
+/** Module state shared by the HITP tests below (they run in file order). */
+const hitp = {
+  connPromise: null as Promise<WireConn> | null,
+  exclaveId: "",
+  sessionA: "",
+  leaseA: "",
+  operationIds: [] as string[],
+  leaseIds: [] as string[],
+  tickets: [] as string[],
+  viewerWs: null as HitpLiveWs | null,
+  controllerWs: null as HitpLiveWs | null,
+};
+
+/** The dedicated HITP exclave connection (operations.v1 + direct media). */
+async function ensureHitpConn(): Promise<WireConn> {
+  if (hitp.connPromise === null) {
+    hitp.connPromise = (async () => {
+      const creds = await mintExclave("browser-e2e-driver-hitp");
+      hitp.exclaveId = creds.exclaveId;
+      const { conn } = await connectExclave(creds, {
+        capabilities: [OPERATIONS_CAPABILITY, BROWSER_DIRECT_MEDIA_CAPABILITY],
+      });
+      return conn;
+    })();
+  }
+  return hitp.connPromise;
+}
+
+/** browser.open on the HITP connection + grant handoff + tunnel ready. */
+async function openHitpSession(openParams: Record<string, unknown> = {}): Promise<string> {
+  const conn = await ensureHitpConn();
+  const open = await okOp(conn, "browser.open", openParams);
+  const sessionId = open.result?.sessionId as string;
+  expect(typeof sessionId).toBe("string");
+  writeGrant(sessionId, open.result?.grant as Record<string, unknown>);
+  await waitForTunnelReady(sessionId, 90_000);
+  return sessionId;
+}
+
+/** Recorded close + grant removal + tunnel-down wait (cleanup paths). */
+async function closeHitpSession(sessionId: string): Promise<void> {
+  const conn = await ensureHitpConn();
+  await op(conn, "browser.close", { sessionId });
+  removeGrant(sessionId);
+  await waitForTunnelDown(sessionId, 60_000).catch(() => {});
+}
+
+/** The safe admin projection of one live browser session. */
+interface HitpSessionProjection {
+  sessionId: string;
+  exclaveId: string;
+  status: string;
+  urlHost: string | null;
+  createdAt: string;
+  grantExpiresAt: string;
+  takeover: {
+    status: string;
+    operationId: string | null;
+    reason: string | null;
+    claimedBy: string | null;
+    expiresAt: string | null;
+    viewerCount: number;
+  };
+}
+
+async function hitpListSessions(): Promise<HitpSessionProjection[]> {
+  const res = await hubApi("/api/browser/sessions");
+  const text = await res.text();
+  expect(res.status, text).toBe(200);
+  const body = JSON.parse(text) as { sessions: HitpSessionProjection[] };
+  expect(Array.isArray(body.sessions)).toBe(true);
+  return body.sessions;
+}
+
+/** POST live-ticket: mints a single-use ticket (recorded for the leak scan). */
+async function hitpMintTicket(sessionId: string): Promise<string> {
+  const res = await hubApi(`/api/browser/sessions/${sessionId}/live-ticket`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+  const text = await res.text();
+  expect(res.status, text).toBe(200);
+  const body = JSON.parse(text) as { ticket: string; expiresAt: string };
+  expect(body.ticket).toMatch(/^[0-9a-f]{64}$/);
+  hitp.tickets.push(body.ticket);
+  return body.ticket;
+}
+
+interface HitpClaimAnswer {
+  leaseId: string;
+  status: string;
+  operationId: string | null;
+  expiresAt: string;
+  claimedBy: string;
+  takeover: Record<string, unknown>;
+}
+
+/** POST takeover/claim: mints the exclusive lease (recorded for the leak scan). */
+async function hitpClaim(sessionId: string): Promise<HitpClaimAnswer> {
+  const res = await hubApi(`/api/browser/sessions/${sessionId}/takeover/claim`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+  const text = await res.text();
+  expect(res.status, text).toBe(200);
+  const body = JSON.parse(text) as HitpClaimAnswer;
+  expect(body.leaseId).toMatch(/^lse_[0-9a-f]{32}$/);
+  hitp.leaseIds.push(body.leaseId);
+  return body;
+}
+
+interface HitpReleaseAnswer {
+  ok: boolean;
+  released: boolean;
+  operationId: string | null;
+  takeover: Record<string, unknown>;
+}
+
+async function hitpRelease(sessionId: string, leaseId: string): Promise<HitpReleaseAnswer> {
+  const res = await hubApi(`/api/browser/sessions/${sessionId}/takeover/release`, {
+    method: "POST",
+    body: JSON.stringify({ leaseId }),
+  });
+  const text = await res.text();
+  expect(res.status, text).toBe(200);
+  return JSON.parse(text) as HitpReleaseAnswer;
+}
+
+test("hitp A1: agent browser.request_takeover opens a waiting_human browser.takeover operation", async () => {
+  const conn = await ensureHitpConn();
+  const sessionId = await openHitpSession();
+  hitp.sessionA = sessionId;
+  await okOp(conn, "browser.navigate", { sessionId, url: "https://login.poc.test/coords" });
+  const base = await okOp(conn, "browser.snapshot", { sessionId });
+  expect(snapshotText(base)).toContain("not-clicked");
+  const reason = "e2e-hitp-takeover-reason-a";
+  const req = await okOp(conn, "browser.request_takeover", { sessionId, reason });
+  expect(req.result?.status).toBe("waiting_human");
+  expect(req.result?.sessionId).toBe(sessionId);
+  const operationId = req.result?.operationId;
+  expect(typeof operationId).toBe("string");
+  hitp.operationIds.push(operationId as string);
+  // Idempotent replay: the same request returns the SAME operation.
+  const replay = await okOp(conn, "browser.request_takeover", { sessionId, reason });
+  expect(replay.result?.operationId).toBe(operationId);
+  expect(replay.result?.status).toBe("waiting_human");
+});
+
+test("hitp A2: the operator sessions list shows the takeover requested with the reason", async () => {
+  const sessions = await hitpListSessions();
+  const projection = sessions.find((s) => s.sessionId === hitp.sessionA);
+  expect(projection).toBeDefined();
+  expect(projection?.exclaveId).toBe(hitp.exclaveId);
+  expect(projection?.urlHost).toBe("login.poc.test");
+  expect(projection?.takeover.status).toBe("requested");
+  expect(projection?.takeover.operationId).toBe(hitp.operationIds[0]);
+  expect(projection?.takeover.reason).toBe("e2e-hitp-takeover-reason-a");
+  expect(projection?.takeover.claimedBy).toBeNull();
+  expect(projection?.takeover.viewerCount).toBe(0);
+});
+
+test("hitp A3: the operator live view authenticates as viewer and receives acked binary frames", async () => {
+  const sessionId = hitp.sessionA;
+  const ticket = await hitpMintTicket(sessionId);
+  const viewer = new HitpLiveWs(sessionId, ticket);
+  hitp.viewerWs = viewer;
+  await viewer.waitOpen();
+  const authOk = await viewer.waitForJson((p) => p.type === "auth_ok", 10_000, "viewer auth_ok");
+  expect(authOk.payload.role).toBe("viewer");
+  const takeover = authOk.payload.takeover as Record<string, unknown> | null;
+  expect(takeover?.status).toBe("requested");
+  // At least one binary live frame, parsed with the production 12-byte header
+  // codec (seq u32, width u16, height u16, reserved u32 = 0) + JPEG payload.
+  const frame = await viewer.waitForBinary(1, 15_000, "the first binary live frame");
+  expect(frame.width).toBeGreaterThan(0);
+  expect(frame.height).toBeGreaterThan(0);
+  expect(frame.jpegBytes).toBeGreaterThan(0);
+  expect(frame.jpegMagic).toBe("ffd8");
+  expect(viewer.decodeErrors).toEqual([]);
+  // The credit backpressure: every binary frame is acked.
+  expect(viewer.acksSent).toBeGreaterThanOrEqual(1);
+  // The sessions list reflects the connected viewer.
+  const sessions = await hitpListSessions();
+  const projection = sessions.find((s) => s.sessionId === sessionId);
+  expect(projection?.takeover.viewerCount).toBe(1);
+});
+
+test("hitp A4: the operator claim mints the exclusive lease and the controller reconnect resumes it", async () => {
+  const sessionId = hitp.sessionA;
+  const operationId = hitp.operationIds[0] as string;
+  const claim = await hitpClaim(sessionId);
+  expect(claim.status).toBe("active");
+  expect(claim.operationId).toBe(operationId);
+  expect(typeof claim.claimedBy).toBe("string");
+  expect(claim.takeover.status).toBe("active");
+  hitp.leaseA = claim.leaseId;
+  // A second claim conflicts with the structured 409.
+  const second = await hubApi(`/api/browser/sessions/${sessionId}/takeover/claim`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+  expect(second.status).toBe(409);
+  const secondBody = (await second.json()) as { error?: string };
+  expect(secondBody.error).toBe("takeover_already_claimed");
+  // The still-connected viewer is pushed the takeover_state transition.
+  const viewer = hitp.viewerWs as HitpLiveWs;
+  await viewer.waitForJson(
+    (p) =>
+      p.type === "takeover_state" &&
+      (p.takeover as Record<string, unknown> | null)?.status === "active",
+    10_000,
+    "takeover_state active on the viewer",
+  );
+  // Reconnect as the controller: a FRESH single-use ticket + the same leaseId.
+  viewer.close();
+  const ticket = await hitpMintTicket(sessionId);
+  const controller = new HitpLiveWs(sessionId, ticket, claim.leaseId);
+  hitp.controllerWs = controller;
+  await controller.waitOpen();
+  const authOk = await controller.waitForJson(
+    (p) => p.type === "auth_ok",
+    10_000,
+    "controller auth_ok",
+  );
+  expect(authOk.payload.role).toBe("controller");
+  const takeover = authOk.payload.takeover as Record<string, unknown> | null;
+  expect(takeover?.status).toBe("active");
+});
+
+test("hitp A5: operator input drives the page while agent ops fail takeover_active", async () => {
+  const conn = await ensureHitpConn();
+  const sessionId = hitp.sessionA;
+  const controller = hitp.controllerWs as HitpLiveWs;
+  const leaseId = hitp.leaseA;
+  // The coordinate canary move (leak-scan sentinel) and the deterministic
+  // click on the /coords closed-shadow widget center (350,175).
+  controller.sendInput(leaseId, {
+    action: "mouse_move",
+    x: HITP_COORD_SENTINEL.x,
+    y: HITP_COORD_SENTINEL.y,
+  });
+  controller.sendInput(leaseId, {
+    action: "mouse_move",
+    x: HITP_COORDS_WIDGET_CENTER.x,
+    y: HITP_COORDS_WIDGET_CENTER.y,
+  });
+  controller.sendInput(leaseId, {
+    action: "click",
+    x: HITP_COORDS_WIDGET_CENTER.x,
+    y: HITP_COORDS_WIDGET_CENTER.y,
+    button: "left",
+  });
+  // The relay paces input at 20 Hz with a 50 ms flush; give the navigator a
+  // moment to dispatch the queued click.
+  await sleep(1500);
+  // While the takeover is active every session-scoped agent op fails
+  // takeover_active (browser.close is the only exemption - proven in C1).
+  await errCodeOp(conn, "browser.snapshot", "takeover_active", { sessionId });
+  await errCodeOp(conn, "browser.navigate", "takeover_active", {
+    sessionId,
+    url: TARGET_URL,
+  });
+  // browser.request_takeover is exempt from the gate and idempotent while
+  // active: it returns the SAME operation, never a second one.
+  const replay = await okOp(conn, "browser.request_takeover", {
+    sessionId,
+    reason: "e2e-hitp-takeover-reason-a",
+  });
+  expect(replay.result?.operationId).toBe(hitp.operationIds[0]);
+  expect(replay.result?.status).toBe("waiting_human");
+});
+
+test("hitp A6: release returns control, the agent consumes the operation and sees the operator click", async () => {
+  const conn = await ensureHitpConn();
+  const sessionId = hitp.sessionA;
+  const operationId = hitp.operationIds[0] as string;
+  const release = await hitpRelease(sessionId, hitp.leaseA);
+  expect(release.ok).toBe(true);
+  expect(release.released).toBe(true);
+  expect(release.operationId).toBe(operationId);
+  expect(release.takeover.status).toBe("none");
+  // The controller WS is pushed the demotion before it disconnects.
+  const controller = hitp.controllerWs as HitpLiveWs;
+  await controller.waitForJson(
+    (p) =>
+      p.type === "takeover_state" &&
+      (p.takeover as Record<string, unknown> | null)?.status === "none",
+    10_000,
+    "takeover_state none on the controller",
+  );
+  controller.close();
+  // The agent consumes the operation the way wait_for_operation does:
+  // operations.wait until ready, then the one-shot operations.claim.
+  let status = "";
+  for (let attempt = 0; attempt < 5 && status !== "ready"; attempt++) {
+    const wait = await okOp(conn, "operations.wait", { operationId, waitMs: 3000 });
+    status = String(wait.result?.status ?? "");
+  }
+  expect(status).toBe("ready");
+  const claim = await okOp(conn, "operations.claim", { operationId });
+  expect(claim.result?.kind).toBe("browser.takeover");
+  expect(claim.result?.sessionId).toBe(sessionId);
+  const get = await okOp(conn, "operations.get", { operationId });
+  expect(get.result?.status).toBe("consumed");
+  // The takeover_active gate is lifted and the operator's coordinate click
+  // landed on the closed-shadow widget.
+  const snap = await okOp(conn, "browser.snapshot", { sessionId });
+  expect(snapshotText(snap)).toContain("shadow-widget-clicked");
+  await closeHitpSession(sessionId);
+});
+
+test("hitp B1: a revealed password suppresses live frames with zero pixel bytes (frame_suppressed)", async () => {
+  const conn = await ensureHitpConn();
+  const sessionId = await openHitpSession();
+  try {
+    await okOp(conn, "browser.navigate", { sessionId, url: "https://login.poc.test/inline" });
+    // Arm the injected-password set (the reveal scan only runs while a
+    // fill_secret password is armed) with the wrong-password secret created
+    // in beforeAll. The field stays type=password (masked) for now.
+    await okOp(conn, "browser.fill_secret", { sessionId, secretKey: "poc-login-wrong" });
+    const req = await okOp(conn, "browser.request_takeover", {
+      sessionId,
+      reason: "e2e-hitp-takeover-reason-b",
+    });
+    hitp.operationIds.push(String(req.result?.operationId));
+    // The operator watches as a viewer first: the masked page streams
+    // binary frames (the control that makes the suppression meaningful).
+    const ticket = await hitpMintTicket(sessionId);
+    const viewer = new HitpLiveWs(sessionId, ticket);
+    await viewer.waitOpen();
+    const authOk = await viewer.waitForJson((p) => p.type === "auth_ok", 10_000, "viewer auth_ok");
+    expect(authOk.payload.role).toBe("viewer");
+    await viewer.waitForBinary(1, 15_000, "a masked binary frame");
+    // Claim and reconnect as the controller.
+    const claim = await hitpClaim(sessionId);
+    viewer.close();
+    const controllerTicket = await hitpMintTicket(sessionId);
+    const controller = new HitpLiveWs(sessionId, controllerTicket, claim.leaseId);
+    await controller.waitOpen();
+    const controllerAuth = await controller.waitForJson(
+      (p) => p.type === "auth_ok",
+      10_000,
+      "controller auth_ok",
+    );
+    expect(controllerAuth.payload.role).toBe("controller");
+    // Drive the reveal PURELY through operator input. The /inline tab order
+    // is username -> password -> Show-password toggle -> Log in; the click on
+    // empty page space resets focus to the document so the Tab sequence
+    // starts at the username field deterministically.
+    controller.sendInput(claim.leaseId, { action: "click", x: 600, y: 500, button: "left" });
+    controller.sendInput(claim.leaseId, { action: "key_press", key: "Tab" });
+    controller.sendInput(claim.leaseId, { action: "insert_text", text: HITP_TYPED_SENTINEL });
+    controller.sendInput(claim.leaseId, { action: "key_press", key: "Tab" });
+    controller.sendInput(claim.leaseId, { action: "key_press", key: "Tab" });
+    controller.sendInput(claim.leaseId, { action: "key_press", key: "Enter" });
+    // The next capture refuses the revealed password fail-closed: a
+    // frame_suppressed CONTROL frame - JSON text, ZERO pixel bytes.
+    const suppressed = await controller.waitForSuppressed(20_000, "frame_suppressed sensitive");
+    expect(suppressed.reason).toBe("sensitive");
+    expect(suppressed.raw).toContain('"type":"frame_suppressed"');
+    // Hide the password again through the same deterministic keyboard path;
+    // binary frames must resume (the relay resets its dedup baseline on
+    // suppression, so the next capture is a full frame).
+    const binaryBefore = controller.binaryFrames.length;
+    controller.sendInput(claim.leaseId, { action: "click", x: 600, y: 500, button: "left" });
+    controller.sendInput(claim.leaseId, { action: "key_press", key: "Tab" });
+    controller.sendInput(claim.leaseId, { action: "key_press", key: "Tab" });
+    controller.sendInput(claim.leaseId, { action: "key_press", key: "Tab" });
+    controller.sendInput(claim.leaseId, { action: "key_press", key: "Enter" });
+    await controller.waitForBinary(binaryBefore + 1, 20_000, "binary frames after hide");
+    controller.close();
+  } finally {
+    await closeHitpSession(sessionId);
+  }
+});
+
+test("hitp C1: a claimed takeover discards the recordVideo recording at close (fail-closed)", async () => {
+  const conn = await ensureHitpConn();
+  // Suppressed path: recordVideo + takeover claim + close -> NO descriptor.
+  const sessionId = await openHitpSession({ recordVideo: true });
+  try {
+    await okOp(conn, "browser.navigate", { sessionId, url: TARGET_URL });
+    await sleep(3000);
+    const req = await okOp(conn, "browser.request_takeover", {
+      sessionId,
+      reason: "e2e-hitp-takeover-reason-c",
+    });
+    hitp.operationIds.push(String(req.result?.operationId));
+    await hitpClaim(sessionId);
+    // browser.close is the one agent op exempt from the takeover_active gate
+    // - it must work while the takeover is active.
+    const close = await okOp(conn, "browser.close", { sessionId });
+    // The recording was suppressed fail-closed at claim time: the close
+    // answer carries NO recording descriptor. This connection advertises
+    // browser_direct_media_v1, so an unsuppressed recording WOULD ride here
+    // (proven by the positive control below).
+    expect(close.result?.recording).toBeUndefined();
+    // The navigator proves the suppression path ran (metadata-only logs).
+    await waitFor(
+      async () =>
+        compose("logs", "--no-color", "navigator").includes(
+          `"event":"session.takeover_recording_suppressed","sessionId":"${sessionId}"`,
+        ),
+      30_000,
+      "navigator takeover_recording_suppressed log",
+    );
+    await waitFor(
+      async () =>
+        compose("logs", "--no-color", "navigator").includes(
+          `"event":"session.recording_suppressed","sessionId":"${sessionId}"`,
+        ),
+      30_000,
+      "navigator recording_suppressed log",
+    );
+  } finally {
+    removeGrant(sessionId);
+    await waitForTunnelDown(sessionId, 60_000).catch(() => {});
+  }
+  // Positive control on the SAME connection: recordVideo WITHOUT a takeover
+  // closes WITH the descriptor - the suppressed assertion is not vacuous.
+  const controlId = await openHitpSession({ recordVideo: true });
+  try {
+    await okOp(conn, "browser.navigate", { sessionId: controlId, url: TARGET_URL });
+    await sleep(3000);
+    const close = await okOp(conn, "browser.close", { sessionId: controlId });
+    const recording = close.result?.recording as { mimeType?: string } | undefined;
+    expect(recording?.mimeType).toBe("video/webm");
+  } finally {
+    removeGrant(controlId);
+    await waitForTunnelDown(controlId, 60_000).catch(() => {});
+  }
+});
+
+test("hitp D1: zero-leak - no lease, ticket, typed text or coordinate sentinel leaks", () => {
+  const auditTrail = ctx.opResponses.join("\n");
+  const hubLogs = compose("logs", "--no-color", "muzzle");
+  const otherLogs = ["navigator", "exclave", "target"]
+    .map((s) => compose("logs", "--no-color", s))
+    .join("\n");
+  const allLogs = `${hubLogs}\n${otherLogs}`;
+  // No password material in the agent-side audit trail either (the existing
+  // leak tests ran before this block added its own op replies).
+  expect(auditTrail).not.toContain(TARGET_PASSWORD);
+  expect(auditTrail).not.toContain("wrong-password-for-e2e");
+  // The typed sentinel text and the coordinate canaries must appear NOWHERE
+  // (neither in the agent-side audit trail nor in any service log).
+  const contentSentinels = [
+    HITP_TYPED_SENTINEL,
+    `"x":${HITP_COORD_SENTINEL.x}`,
+    `"x": ${HITP_COORD_SENTINEL.x}`,
+    `"y":${HITP_COORD_SENTINEL.y}`,
+    `"y": ${HITP_COORD_SENTINEL.y}`,
+  ];
+  for (const sentinel of contentSentinels) {
+    expect(auditTrail).not.toContain(sentinel);
+    expect(allLogs).not.toContain(sentinel);
+  }
+  // Live tickets are single-use operator credentials: never in agent replies,
+  // never in any log.
+  for (const ticket of hitp.tickets) {
+    expect(auditTrail).not.toContain(ticket);
+    expect(allLogs).not.toContain(ticket);
+  }
+  // Lease ids never reach the agent-side audit trail or the non-Hub logs.
+  for (const leaseId of hitp.leaseIds) {
+    expect(auditTrail).not.toContain(leaseId);
+    expect(otherLogs).not.toContain(leaseId);
+  }
+  // Hub logs: the lease id is whitelisted metadata of the "session.takeover"
+  // lifecycle line (the backend pins this whitelist in
+  // server/test/browser-takeover.test.ts). It must appear NOWHERE else - no
+  // access log line, no ops audit row, no relay or error line.
+  for (const line of hubLogs.split("\n")) {
+    for (const leaseId of hitp.leaseIds) {
+      if (line.includes(leaseId)) {
+        expect(line).toContain('"event":"session.takeover"');
+      }
+    }
   }
 });

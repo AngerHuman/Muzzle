@@ -1213,8 +1213,9 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   event (session id only — never page content or secrets). Known boundaries:
   visibility is best-effort (inline styles / hidden attribute; stylesheet-driven
   hiding is not computed — fail-closed direction); canvas/WebGL-rendered
-  secrets are out of scope. Streaming/live-view gating is a separate future
-  phase.
+  secrets are out of scope. The HITP Phase 1 operator live view reuses this
+  same masked capture path for its frames (see
+  [`hitp-browser-takeover.md`](hitp-browser-takeover.md)).
 - **Proxy-refusal mapping**: a Firefox `NS_ERROR_PROXY_FORBIDDEN`
   navigation failure (an egress-policy denial surfaced through the per-session
   proxy — a dialer refusal: bad port or non-public IP; the proxy itself
@@ -1227,8 +1228,11 @@ name, `browser_close` answers `profileSaved`, and two tools are added —
   the entire surface. `browser_fill_secret` returns field names only, never
   values, plus a `status` that distinguishes `no_form` from `challenge` (an
   anti-bot interstitial is showing). `human_required` is produced ONLY for
-  secrets carrying MFA/TOTP material — there is no human-takeover flow; the
-  agent completes challenge pages itself via `browser_act` on the snapshot
+  secrets carrying MFA/TOTP material — the agent still cannot fill those
+  itself; since HITP Phase 1 an operator can take exclusive control of the
+  session in the live view and complete the challenge there (see
+  [`hitp-browser-takeover.md`](hitp-browser-takeover.md)). The agent
+  completes ordinary challenge pages itself via `browser_act` on the snapshot
   refs (the navigator launches with tuned `myuri` humanization
   (SpeedUp Phase 1 — see "Browser iteration speed"), and iframe refs are
   frame-qualified `fNeN` — main-frame refs may carry an `fN` prefix after
@@ -1502,9 +1506,13 @@ requests nothing gets byte-for-byte the pre-0.9.3 result shape.
   Profile-bound sessions auto-save on a normal `browser_close` — see
   "Persistent browser profiles (Phase 1)" below.
 - Anti-detect/anonymity guarantees, Chromium backend, multi-navigator scheduling,
-  MFA/CAPTCHA takeover, app-level encryption of the profile
+  automated MFA/CAPTCHA solving, app-level encryption of the profile
   volume: explicitly out of scope (Phase 1 profiles are plaintext on the
-  host volume — see "Persistent browser profiles (Phase 1)").
+  host volume — see "Persistent browser profiles (Phase 1)"). Human
+  MFA/CAPTCHA completion is no longer out of scope: HITP Phase 1 shipped an
+  operator live view with exclusive takeover (see
+  [`hitp-browser-takeover.md`](hitp-browser-takeover.md)) — only automated
+  solving remains excluded.
 - **Snapshot redaction is fail-closed**: single-line form-control values
   (the `: value` suffixes on value-carrying roles) are redacted, and the
   multiline rendering shapes the parser recognizes (YAML block-scalar headers
@@ -1551,8 +1559,11 @@ requests nothing gets byte-for-byte the pre-0.9.3 result shape.
   tuned `myuri` humanization (SpeedUp Phase 1) and `disable_coop: true` — the latter keeps the
   cross-origin Turnstile iframe in the same process group so `click_at`
   clicks register; Camoucat issue #150, ticket
-  `bafyreihrlhmorda3xygnzgdpsgmtzyuv2xewobvrp62z6mhjoheqfjkt74`) — human
-  takeover remains out of scope.
+  `bafyreihrlhmorda3xygnzgdpsgmtzyuv2xewobvrp62z6mhjoheqfjkt74`). When the
+  agent cannot complete a challenge itself, HITP Phase 1 lets it request an
+  operator takeover — the operator finishes the challenge in the live view
+  (see [`hitp-browser-takeover.md`](hitp-browser-takeover.md)); automated
+  MFA/CAPTCHA solving remains out of scope.
 
 ## Binary streaming Phase 1 (ticket `bafyreicootmseyaxb25yirxhboh2wliafv2pd35rakfyyve2n6sxcitbkq`)
 
@@ -1628,9 +1639,12 @@ Web UI --GET /api/browser/sessions/:sessionId/artifacts/:artifactId--> Hub (:808
   control-token auth, DTO-validated path, the ArtifactStore's
   (sessionId, exclaveId, hubBootId) binding re-checked on every get, active
   streams bounded per session (same cap as the ingress) and destroyed on
-  close/revoke/teardown. No Web UI consumer is implemented yet — this is
-  the secured backend contract for a future Phase 2 UI/API client
-  (operator-authenticated admin relay).
+  close/revoke/teardown. The artifact relay itself still has no Web UI
+  consumer — this is the secured backend contract for a future Phase 2
+  UI/API client (operator-authenticated admin relay). The HITP Phase 1 live
+  view (web console `/browser` + `BrowserLiveModal`) consumes the separate
+  live-frame / operator-input / takeover-state endpoints, not this relay
+  (see [`hitp-browser-takeover.md`](hitp-browser-takeover.md)).
 
 ### Opt-in recordVideo (.webm) and the close-time conflict
 
@@ -2257,7 +2271,10 @@ live values.
 - Full `deadlineMs` cancellation propagation from client to Hub to navigator.
 - Grant renew/refresh flow for sessions longer than the grant TTL.
 - Full proxy/UDP/WebRTC/SOCKS5/MASQUE support.
-- MFA/CAPTCHA human takeover flow.
+- Automated MFA/CAPTCHA solving (the HITP Phase 1 operator live view +
+  exclusive human takeover shipped — see
+  [`hitp-browser-takeover.md`](hitp-browser-takeover.md) — but no automated
+  solver).
 - App-level encryption of the persistent profile volume (Phase 1 stores
   profiles plaintext — the host disk and its backups must be encrypted;
   see "Persistent browser profiles (Phase 1)").

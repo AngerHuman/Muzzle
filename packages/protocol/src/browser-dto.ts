@@ -55,7 +55,10 @@ import {
   type ValidationArguments,
   Validator,
 } from "@muzzle/validator";
-
+// Local use of the class-free bounds declared in ./browser-live-frame (the
+// DTO decorators and message constants below interpolate them); the module's
+// full surface is re-exported at the bottom of this file.
+import { MAX_OPERATOR_WHEEL_DELTA, OPERATOR_TEXT_MAX_LENGTH } from "./browser-live-frame";
 import { ID_SEGMENT_RE, NAVIGATE_URL_RE, SHA256_HEX_RE } from "./wire-shapes";
 
 // --- 0.9.18 egress identity: shared locale/timezone validators ------------------
@@ -1221,16 +1224,23 @@ export const OPERATOR_MOUSE_BUTTON_MESSAGE = 'button must be one of "left", "mid
 export const MAX_OPERATOR_COORD = 100_000;
 export const OPERATOR_COORD_MESSAGE = `x/y must be finite numbers between 0 and ${MAX_OPERATOR_COORD} (CSS viewport pixels)`;
 
-/** Absolute cap for one wheel delta (deltaX or deltaY), symmetric. */
-export const MAX_OPERATOR_WHEEL_DELTA = 10_000;
+/**
+ * Absolute cap for one wheel delta (deltaX or deltaY), symmetric. The bound
+ * itself is declared in the class-free ./browser-live-frame module (the web
+ * console imports it without pulling Validator subclasses into its program)
+ * and re-exported below; the message stays next to the DTO decorators.
+ */
 export const OPERATOR_WHEEL_DELTA_MESSAGE = `deltaX/deltaY must be finite numbers between -${MAX_OPERATOR_WHEEL_DELTA} and ${MAX_OPERATOR_WHEEL_DELTA}`;
 
 /** operator-input `key` cap (wire shape). */
 export const OPERATOR_KEY_MAX_LENGTH = 64;
 export const OPERATOR_KEY_MESSAGE = `key must be a string of 1-${OPERATOR_KEY_MAX_LENGTH} characters without NUL bytes`;
 
-/** operator-input `text` cap (wire shape). */
-export const OPERATOR_TEXT_MAX_LENGTH = 512;
+/**
+ * operator-input `text` cap (wire shape). The bound itself is declared in the
+ * class-free ./browser-live-frame module and re-exported below (same split as
+ * MAX_OPERATOR_WHEEL_DELTA); the message stays next to the DTO.
+ */
 export const OPERATOR_TEXT_MESSAGE = `text must be a string of 1-${OPERATOR_TEXT_MAX_LENGTH} characters without NUL bytes`;
 
 /** NUL-free key shape (the length bounds are @MinLength/@MaxLength's job). */
@@ -1484,109 +1494,24 @@ export class TakeoverStateDto extends Validator {
   static override readonly validateOptions = STRICT_VALIDATE_OPTIONS;
 }
 
-// --- binary live-frame codec (Hub relay + web console, PR 4) ---------------------
+// --- class-free live-view wire contract (declared in ./browser-live-frame) ------
 //
-// Dependency-free (no Node APIs — this package stays browser-safe): a live
-// frame is ONE binary WebSocket frame = a fixed 12-byte big-endian header +
-// the raw JPEG bytes:
-//
-//   bytes 0..3   uint32  seq       (monotonic frame sequence)
-//   bytes 4..5   uint16  width     (CSS px)
-//   bytes 6..7   uint16  height    (CSS px)
-//   bytes 8..11  uint32  reserved  (must be 0)
-//   bytes 12..N  raw JPEG bytes
-//
-// The browser consumer parses the header via DataView and decodes
-// `createImageBitmap(new Blob([buf.slice(12)], { type: "image/jpeg" }))`.
-
-/** The fixed live-frame header size, in bytes. */
-export const LIVE_FRAME_HEADER_BYTES = 12;
-
-/** The parsed live-frame header (reserved is validated, never surfaced). */
-export interface LiveFrameHeader {
-  /** Monotonic frame sequence number (uint32). */
-  seq: number;
-  /** Frame width in CSS pixels (uint16, at least 1). */
-  width: number;
-  /** Frame height in CSS pixels (uint16, at least 1). */
-  height: number;
-}
-
-/** The decoded live frame: the header plus the raw JPEG payload. */
-export interface LiveFrame {
-  header: LiveFrameHeader;
-  /** The raw JPEG bytes (possibly empty for a header-only probe). */
-  jpeg: Uint8Array;
-}
-
-const UINT16_MAX = 0xffff;
-const UINT32_MAX = 0xffffffff;
-
-function assertUint32(value: number, field: string): void {
-  if (!Number.isInteger(value) || value < 0 || value > UINT32_MAX) {
-    throw new RangeError(`live frame ${field} must be an integer between 0 and ${UINT32_MAX}`);
-  }
-}
-
-function assertUint16Dimension(value: number, field: string): void {
-  if (!Number.isInteger(value) || value < 1 || value > UINT16_MAX) {
-    throw new RangeError(`live frame ${field} must be an integer between 1 and ${UINT16_MAX}`);
-  }
-}
-
-/**
- * Encode one full live frame (header + JPEG) for a binary WebSocket send.
- * Validates the header ranges (seq uint32; width/height uint16, at least 1)
- * and always writes reserved = 0. Throws RangeError on an out-of-range
- * header — a malformed frame must never reach the wire.
- */
-export function encodeLiveFrame(header: LiveFrameHeader, jpeg: Uint8Array): Uint8Array {
-  assertUint32(header.seq, "seq");
-  assertUint16Dimension(header.width, "width");
-  assertUint16Dimension(header.height, "height");
-  const frame = new Uint8Array(LIVE_FRAME_HEADER_BYTES + jpeg.length);
-  const view = new DataView(frame.buffer);
-  view.setUint32(0, header.seq);
-  view.setUint16(4, header.width);
-  view.setUint16(6, header.height);
-  view.setUint32(8, 0); // reserved — must be 0
-  frame.set(jpeg, LIVE_FRAME_HEADER_BYTES);
-  return frame;
-}
-
-/**
- * Decode and validate the 12-byte header of a live frame (header-only
- * helper). Throws on a truncated buffer (< 12 bytes), a non-zero reserved
- * field, or a zero width/height — a malformed frame is rejected before any
- * JPEG byte is touched.
- */
-export function decodeLiveFrameHeader(bytes: Uint8Array): LiveFrameHeader {
-  if (bytes.length < LIVE_FRAME_HEADER_BYTES) {
-    throw new Error(
-      `malformed live frame: expected at least ${LIVE_FRAME_HEADER_BYTES} header bytes, got ${bytes.length}`,
-    );
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const reserved = view.getUint32(8);
-  if (reserved !== 0) {
-    throw new Error(`malformed live frame: reserved header field must be 0, got ${reserved}`);
-  }
-  const header: LiveFrameHeader = {
-    seq: view.getUint32(0),
-    width: view.getUint16(4),
-    height: view.getUint16(6),
-  };
-  assertUint16Dimension(header.width, "width");
-  assertUint16Dimension(header.height, "height");
-  return header;
-}
-
-/**
- * Decode and validate a full live frame: the header (via
- * decodeLiveFrameHeader) plus the raw JPEG payload (every byte after the
- * 12-byte header; possibly empty).
- */
-export function decodeLiveFrame(bytes: Uint8Array): LiveFrame {
-  const header = decodeLiveFrameHeader(bytes);
-  return { header, jpeg: bytes.subarray(LIVE_FRAME_HEADER_BYTES) };
-}
+// The binary live-frame codec (LIVE_FRAME_HEADER_BYTES, LiveFrameHeader /
+// LiveFrame, encodeLiveFrame / decodeLiveFrameHeader / decodeLiveFrame) and
+// the pure numeric bounds the web console needs class-free
+// (MAX_OPERATOR_WHEEL_DELTA, OPERATOR_TEXT_MAX_LENGTH) are declared ONCE in
+// the dependency-free ./browser-live-frame module and re-exported HERE so
+// existing @muzzle/protocol/browser-dto consumers stay unchanged — the same
+// split this module already uses for ./browser-takeover. The web console
+// imports ./browser-live-frame directly, keeping Validator subclasses out of
+// its typecheck program.
+export {
+  decodeLiveFrame,
+  decodeLiveFrameHeader,
+  encodeLiveFrame,
+  LIVE_FRAME_HEADER_BYTES,
+  type LiveFrame,
+  type LiveFrameHeader,
+  MAX_OPERATOR_WHEEL_DELTA,
+  OPERATOR_TEXT_MAX_LENGTH,
+} from "./browser-live-frame";

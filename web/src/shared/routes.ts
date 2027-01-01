@@ -16,6 +16,12 @@ export const SHELL_ROUTES = [
     icon: "shield",
     hint: "Pending human decisions",
   },
+  {
+    path: "/browser",
+    title: "Browser",
+    icon: "globe",
+    hint: "Live operator view",
+  },
 ] as const satisfies readonly { path: string; title: string; icon: IconName; hint: string }[];
 
 /** Every page the shell can render. */

@@ -453,6 +453,11 @@ credentials. Errors are JSON `{ "error": "..." }`, request bodies are capped at
 | `GET /api/execd/download`                                    | Bearer-token-only (query ignored); streams `muzzle-execd` with `x-execd-sha256`; tokens minted over mTLS                                                                                            |
 | `GET /api/execd/latest`                                      | latest public `execd-v*` release; feeds the console's "update available" badge                                                                                                                      |
 | `GET /api/browser/sessions/:sessionId/artifacts/:artifactId` | operator-authenticated (`requireAdmin`) Phase 1 artifact relay: streams navigator media bytes (screenshots / recordings) with Range passthrough (`200`/`206`/`416`/`404`); feature disabled → `404` |
+| `GET /api/browser/sessions`                                  | live browser session list — metadata-only projection (`sessionId`, `exclaveId`, `status`, `urlHost` hostname-only, `createdAt`, `grantExpiresAt`, takeover state + viewerCount); disabled → `404`   |
+| `POST /api/browser/sessions/:sessionId/live-ticket`          | body `{}` → `{ticket, expiresAt}`; single-use 30 s ticket bound to the session + operator (returned once in the body, never in a URL/log); same-origin Origin + JSON body required                  |
+| `POST /api/browser/sessions/:sessionId/takeover/claim`       | body `{}` → `{leaseId, status, operationId, expiresAt, claimedBy, takeover}`; exclusive operator claim (concurrent second claim → `409 takeover_already_claimed`); suppresses recording fail-closed |
+| `POST /api/browser/sessions/:sessionId/takeover/release`     | body `{leaseId}` → `{ok, released, operationId, takeover}`; returns control to the agent (linked operation `waiting_human` → `ready`); foreign/stale lease → structured conflict                    |
+| `WS /ws/browser/sessions/:sessionId/live`                    | live-view relay (binary JPEG frames + JSON control; ticket auth within 5 s; close 4001/4002/4004/4401; 1 controller + 2 viewers; 30 s grace) — details in `docs/design/hitp-browser-takeover.md`    |
 
 - `before` on `/api/logs` is an exclusive id cursor: responses return only rows
   with a smaller `id`; request `limit + 1` to check for more.

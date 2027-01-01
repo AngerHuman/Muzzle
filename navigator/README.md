@@ -625,8 +625,12 @@ not the restarts.
   are the exception: the fingerprint persisted in the profile's `meta.json`
   is reused on every restore (fingerprint continuity — see "Persistent
   browser profiles (Phase 1)" above).
-- No MFA/CAPTCHA human takeover; single page per session. Persistent
-  profiles exist in Phase 1 (engine only — see "Persistent browser
+- No automated MFA/CAPTCHA solving; single page per session. A human operator
+  CAN now take over a session in the HITP Phase 1 live view (the Hub
+  `live-frame` / `operator-input` / `takeover-state` endpoints behind the web
+  console `/browser` page — see `docs/design/hitp-browser-takeover.md`) to
+  complete a challenge manually; only automated solving remains out of scope.
+  Persistent profiles exist in Phase 1 (engine only — see "Persistent browser
   profiles (Phase 1)" above); app-level encryption of the profile volume
   is NOT built (plaintext on the host volume — the host disk and its
   backups must be encrypted). Anti-bot interstitials (Cloudflare/Anubis) are detected and

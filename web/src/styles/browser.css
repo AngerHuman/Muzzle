@@ -1,0 +1,119 @@
+/* === Browser page + live-view modal (HITP Phase 1 PR 5) ======================
+   The sessions table's takeover cell, and the BrowserLiveModal chrome: the
+   meta row, the grace/notice banners, the canvas stage with its suppressed
+   overlay, and the visually-hidden keyboard-capture input. The dialog itself
+   reuses the shared DialogShell classes; only the live-view specifics live
+   here. */
+
+/* --- Sessions table (BrowserPage) ------------------------------------------- */
+
+.browser-session__takeover {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+}
+
+.browser-session__takeover-detail {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* --- Live-view modal (BrowserLiveModal) -------------------------------------- */
+
+/* The live view needs the width: the shared dialog caps out narrow for
+   forms, while a remote screen wants the room. */
+.dialog.browser-live {
+  width: min(1080px, 94vw);
+}
+
+.browser-live__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  align-items: center;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.browser-live__banner {
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--warn);
+  border-radius: 10px;
+  background: color-mix(in oklch, var(--warn) 12%, transparent);
+  color: var(--warn-text);
+  font-size: 13px;
+}
+
+.browser-live__notice {
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--danger);
+  border-radius: 10px;
+  background: color-mix(in oklch, var(--danger) 10%, transparent);
+  color: var(--danger-text);
+  font-size: 13px;
+}
+
+/* The stage holds the canvas and any overlay stacked on top of it. */
+.browser-live__stage {
+  position: relative;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-inset);
+  overflow: hidden;
+}
+
+/* The canvas fills the stage width; the height follows the frame's aspect
+   ratio (the width/height attributes carry it). Pointer coordinates map
+   through the element rect, so any display size stays accurate. */
+.browser-live__canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: crosshair;
+}
+
+.browser-live__suppressed,
+.browser-live__overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  text-align: center;
+  font-size: 14px;
+  color: var(--text-soft);
+  background: var(--panel-inset);
+}
+
+.browser-live__suppressed {
+  color: var(--warn-text);
+}
+
+/* The keyboard-capture input: focusable (it must hold the caret for key
+   events) but visually hidden — it is a conduit, not a form control. */
+.browser-live__capture {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.browser-live__hint {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: var(--faint);
+}

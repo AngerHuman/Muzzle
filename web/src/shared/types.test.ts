@@ -17,6 +17,16 @@ import {
   draftToCreateBody,
   draftToPatchBody,
   isAdminOperationProjection,
+  isBrowserLiveAuthOkFrame,
+  isBrowserLiveErrorFrame,
+  isBrowserLiveFrameSuppressedFrame,
+  isBrowserLiveTakeoverStateFrame,
+  isBrowserLiveTicketResponse,
+  isBrowserSessionProjection,
+  isBrowserTakeoverClaimResponse,
+  isBrowserTakeoverProjection,
+  isBrowserTakeoverReleaseResponse,
+  isBrowserTakeoverUpdatedPayload,
   isExclaveRecord,
   isExclaveSession,
   isExclaveSudoState,
@@ -806,5 +816,183 @@ describe("wire guards, DTO-backed characterization (CR17-02)", () => {
     const snapshot = JSON.stringify(row);
     expect(isSecretRecord(row)).toBe(true);
     expect(JSON.stringify(row)).toBe(snapshot);
+  });
+});
+
+// --- HITP Phase 1 PR 5: the browser live-view wire guards ---------------------------
+
+describe("browser live-view wire guards", () => {
+  const takeover = {
+    status: "requested",
+    operationId: "op_1",
+    reason: "Need a human",
+    claimedBy: null,
+    expiresAt: "2026-12-12T10:04:00.000Z",
+    viewerCount: 2,
+  };
+  const sessionRow = {
+    sessionId: "bs_0123456789abcdef0123456789abcdef",
+    exclaveId: "ex_1",
+    status: "active",
+    urlHost: "login.poc.test",
+    createdAt: "2026-12-12T09:59:00.000Z",
+    grantExpiresAt: "2026-12-12T10:59:00.000Z",
+    takeover,
+  };
+
+  test("isBrowserSessionProjection: every dereferenced field is checked", () => {
+    expect(isBrowserSessionProjection(sessionRow)).toBe(true);
+    expect(isBrowserSessionProjection({ ...sessionRow, urlHost: null })).toBe(true);
+    expect(isBrowserSessionProjection({ ...sessionRow, status: "terminated" })).toBe(true);
+    // Enum fields reject unknown values.
+    expect(isBrowserSessionProjection({ ...sessionRow, status: "banana" })).toBe(false);
+    expect(
+      isBrowserSessionProjection({ ...sessionRow, takeover: { ...takeover, status: "banana" } }),
+    ).toBe(false);
+    // Required keys must be present with the right type.
+    expect(isBrowserSessionProjection({ ...sessionRow, sessionId: 42 })).toBe(false);
+    expect(isBrowserSessionProjection({ ...sessionRow, urlHost: 42 })).toBe(false);
+    const { grantExpiresAt: _drop, ...noGrant } = sessionRow;
+    expect(isBrowserSessionProjection(noGrant)).toBe(false);
+    // The nested takeover projection is validated, not passed through.
+    expect(isBrowserSessionProjection({ ...sessionRow, takeover: { status: "none" } })).toBe(false);
+    expect(isBrowserSessionProjection({ ...sessionRow, takeover: null })).toBe(false);
+    // viewerCount: optional, but an int >= 0 when present.
+    expect(
+      isBrowserSessionProjection({
+        ...sessionRow,
+        takeover: { ...takeover, viewerCount: undefined },
+      }),
+    ).toBe(true);
+    expect(
+      isBrowserSessionProjection({ ...sessionRow, takeover: { ...takeover, viewerCount: -1 } }),
+    ).toBe(false);
+    expect(
+      isBrowserSessionProjection({ ...sessionRow, takeover: { ...takeover, viewerCount: 1.5 } }),
+    ).toBe(false);
+  });
+
+  test("isBrowserTakeoverProjection: nullable fields require their key", () => {
+    expect(isBrowserTakeoverProjection(takeover)).toBe(true);
+    expect(isBrowserTakeoverProjection({ ...takeover, reason: null })).toBe(true);
+    expect(isBrowserTakeoverProjection({ ...takeover, reason: 7 })).toBe(false);
+    const { claimedBy: _drop, ...noClaimedBy } = takeover;
+    expect(isBrowserTakeoverProjection(noClaimedBy)).toBe(false);
+    expect(isBrowserTakeoverProjection({ ...takeover, status: "active" })).toBe(true);
+    expect(isBrowserTakeoverProjection({ ...takeover, status: "none" })).toBe(true);
+  });
+
+  test("the REST answer guards check their full shapes", () => {
+    expect(
+      isBrowserLiveTicketResponse({
+        ticket: "ab".repeat(32),
+        expiresAt: "2026-12-12T10:00:30.000Z",
+      }),
+    ).toBe(true);
+    expect(isBrowserLiveTicketResponse({ ticket: "ab" })).toBe(false);
+    expect(isBrowserLiveTicketResponse({ ticket: 42, expiresAt: "x" })).toBe(false);
+
+    const claim = {
+      leaseId: `lse_${"ab".repeat(16)}`,
+      status: "active",
+      operationId: "op_1",
+      expiresAt: "2026-12-12T10:14:00.000Z",
+      claimedBy: "Ops",
+      takeover: { ...takeover, status: "active" },
+    };
+    expect(isBrowserTakeoverClaimResponse(claim)).toBe(true);
+    expect(isBrowserTakeoverClaimResponse({ ...claim, takeover: null })).toBe(true);
+    expect(isBrowserTakeoverClaimResponse({ ...claim, leaseId: 7 })).toBe(false);
+    expect(isBrowserTakeoverClaimResponse({ ...claim, takeover: { status: "active" } })).toBe(
+      false,
+    );
+
+    const release = {
+      ok: true,
+      released: true,
+      operationId: null,
+      takeover: { ...takeover, status: "none", operationId: null, reason: null, expiresAt: null },
+    };
+    expect(isBrowserTakeoverReleaseResponse(release)).toBe(true);
+    expect(isBrowserTakeoverReleaseResponse({ ...release, ok: "yes" })).toBe(false);
+    expect(isBrowserTakeoverReleaseResponse({ ...release, takeover: null })).toBe(true);
+  });
+
+  test("isBrowserTakeoverUpdatedPayload mirrors the protocol admin-event payload", () => {
+    const payload = {
+      sessionId: "bs_1",
+      status: "active",
+      operationId: null,
+      reason: null,
+      claimedBy: "Ops",
+      expiresAt: null,
+    };
+    expect(isBrowserTakeoverUpdatedPayload(payload)).toBe(true);
+    expect(isBrowserTakeoverUpdatedPayload({ ...payload, status: "banana" })).toBe(false);
+    expect(isBrowserTakeoverUpdatedPayload({ ...payload, sessionId: 7 })).toBe(false);
+    // viewerCount is NOT part of the event payload shape's required keys, but
+    // an extra key is tolerated (unknown keys are stripped, not rejected).
+    expect(isBrowserTakeoverUpdatedPayload({ ...payload, viewerCount: 3 })).toBe(true);
+  });
+
+  test("the WS frame guards validate the control plane", () => {
+    const authOk = {
+      type: "auth_ok",
+      role: "controller",
+      takeover: { ...takeover, status: "active" },
+      viewport: { width: 800, height: 600 },
+    };
+    expect(isBrowserLiveAuthOkFrame(authOk)).toBe(true);
+    expect(isBrowserLiveAuthOkFrame({ ...authOk, role: "viewer" })).toBe(true);
+    expect(isBrowserLiveAuthOkFrame({ ...authOk, role: "superuser" })).toBe(false);
+    expect(isBrowserLiveAuthOkFrame({ ...authOk, takeover: null, viewport: null })).toBe(true);
+    expect(isBrowserLiveAuthOkFrame({ ...authOk, viewport: { width: 0, height: 600 } })).toBe(
+      false,
+    );
+    expect(isBrowserLiveAuthOkFrame({ ...authOk, viewport: { width: 800 } })).toBe(false);
+
+    expect(
+      isBrowserLiveFrameSuppressedFrame({ type: "frame_suppressed", seq: 7, reason: "sensitive" }),
+    ).toBe(true);
+    expect(
+      isBrowserLiveFrameSuppressedFrame({ type: "frame_suppressed", seq: 7, reason: "unmaskable" }),
+    ).toBe(true);
+    expect(
+      isBrowserLiveFrameSuppressedFrame({ type: "frame_suppressed", seq: 7, reason: "odd" }),
+    ).toBe(false);
+    expect(
+      isBrowserLiveFrameSuppressedFrame({ type: "frame_suppressed", seq: -1, reason: "sensitive" }),
+    ).toBe(false);
+
+    expect(
+      isBrowserLiveTakeoverStateFrame({ type: "takeover_state", takeover: { ...takeover } }),
+    ).toBe(true);
+    expect(isBrowserLiveTakeoverStateFrame({ type: "takeover_state", takeover: null })).toBe(false);
+
+    expect(
+      isBrowserLiveErrorFrame({ type: "error", code: "shortcut_blocked", message: "No." }),
+    ).toBe(true);
+    expect(isBrowserLiveErrorFrame({ type: "error", code: 7, message: "No." })).toBe(false);
+  });
+
+  test("the browser guards reject non-objects", () => {
+    const guards = [
+      isBrowserSessionProjection,
+      isBrowserTakeoverProjection,
+      isBrowserLiveTicketResponse,
+      isBrowserTakeoverClaimResponse,
+      isBrowserTakeoverReleaseResponse,
+      isBrowserTakeoverUpdatedPayload,
+      isBrowserLiveAuthOkFrame,
+      isBrowserLiveFrameSuppressedFrame,
+      isBrowserLiveTakeoverStateFrame,
+      isBrowserLiveErrorFrame,
+    ];
+    for (const guard of guards) {
+      expect(guard(null)).toBe(false);
+      expect(guard([])).toBe(false);
+      expect(guard("row")).toBe(false);
+      expect(guard(7)).toBe(false);
+    }
   });
 });
