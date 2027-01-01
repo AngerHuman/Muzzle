@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## [0.11.1](https://github.com/AngerHuman/Muzzle/compare/v0.11.0...v0.11.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **web:** polish approvals queue and detail dialog UX ([#206](https://github.com/AngerHuman/Muzzle/issues/206)) ([ddda3b5](https://github.com/AngerHuman/Muzzle/commit/ddda3b5abe08c38d101850077e1326d5ddf98608))
+
 ## [0.11.0](https://github.com/AngerHuman/Muzzle/compare/v0.10.24...v0.11.0) (2027-01-01)
 
 
