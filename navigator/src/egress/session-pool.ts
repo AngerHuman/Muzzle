@@ -3,8 +3,7 @@
  * mutable state (READY pool, active/pending/media streams, waiters, grant
  * expiry and media-retention timers) plus the revoked-id tombstones.
  *
- * Split out of navigator/src/egress-ingress.ts (ticket fd6e5): the pool owns
- * registerSession / revokeSession / suspendForMediaRetention /
+ * The pool owns registerSession / revokeSession / suspendForMediaRetention /
  * revokeStaleSessions, the derived per-session counters, the waiter
  * notification and the grant authentication sequence shared by phase 1
  * (POST /egress/ready) and the media path (GET /media/artifacts/:id).
@@ -177,8 +176,8 @@ export interface SessionState {
   waiters: (() => void)[];
   grantExpiryTimer: ReturnType<typeof setTimeout> | null;
   /**
-   * Media-only retention after a session close that produced a recording
-   * (Phase 1 video): the READY pool and every stream are dead, but media
+   * Media-only retention after a session close that produced a recording:
+   * the READY pool and every stream are dead, but media
    * downloads (GET /media/artifacts/:id) stay authorized until
    * mediaOnlyUntil (bounded by the grant expiry), when the session is fully
    * revoked (wipe + tombstone). READY/CONNECT on a media-only session answer
@@ -308,25 +307,15 @@ export class IngressSessionPool {
   }
 
   /**
-   * Revoke: kill the session's READY pool and every active stream, scrub the
-   * token material, remove the session from the map and remember the id in a
-   * TTL tombstone so further phase-1 requests are answered 410 revoked.
-   * Idempotent.
+   * The teardown kill set shared by revokeSession and
+   * suspendForMediaRetention: destroy the READY pool, the in-flight CONNECT
+   * negotiations, the active streams and the active media downloads, then
+   * wake the pool waiters. revokeSession passes its artifact wipe as
+   * beforeNotify so the wipe still lands between the kill set and the
+   * waiter wake-up; suspendForMediaRetention notifies right after the kill
+   * set.
    */
-  revokeSession(sessionId: string, reason: string): boolean {
-    const session = this.sessions.get(sessionId);
-    if (!session) return false;
-    session.revoked = true;
-    this.log({ event: "egress.session.revoked", sessionId, reason });
-    if (session.grantExpiryTimer !== null) {
-      clearTimeout(session.grantExpiryTimer);
-      session.grantExpiryTimer = null;
-    }
-    if (session.mediaRetentionTimer !== null) {
-      clearTimeout(session.mediaRetentionTimer);
-      session.mediaRetentionTimer = null;
-    }
-    session.mediaOnly = false;
+  private destroySessionStreams(session: SessionState, beforeNotify?: () => void): void {
     for (const conn of [...session.readyPool]) {
       this.removeFromPool(session, conn);
       conn.sock.destroy();
@@ -347,10 +336,35 @@ export class IngressSessionPool {
       sock.destroy();
     }
     session.activeMediaStreams.clear();
-    // Wipe the session's stored media artifacts (RAM) on revoke/expiry too —
-    // not only on session close or the per-artifact TTL (review fix).
-    this.artifacts?.wipeSession?.(sessionId);
+    beforeNotify?.();
     this.notifyWaiters(session);
+  }
+
+  /**
+   * Revoke: kill the session's READY pool and every active stream, scrub the
+   * token material, remove the session from the map and remember the id in a
+   * TTL tombstone so further phase-1 requests are answered 410 revoked.
+   * Idempotent.
+   */
+  revokeSession(sessionId: string, reason: string): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    session.revoked = true;
+    this.log({ event: "egress.session.revoked", sessionId, reason });
+    if (session.grantExpiryTimer !== null) {
+      clearTimeout(session.grantExpiryTimer);
+      session.grantExpiryTimer = null;
+    }
+    if (session.mediaRetentionTimer !== null) {
+      clearTimeout(session.mediaRetentionTimer);
+      session.mediaRetentionTimer = null;
+    }
+    session.mediaOnly = false;
+    this.destroySessionStreams(session, () => {
+      // Wipe the session's stored media artifacts (RAM) on revoke/expiry too —
+      // not only on session close or the per-artifact TTL.
+      this.artifacts?.wipeSession?.(sessionId);
+    });
     // Drop the entry so session/token retention cannot grow unbounded.
     // In-flight openStream callers hold their own reference and observe
     // session.revoked; new lookups miss the map and hit the tombstone.
@@ -363,8 +377,8 @@ export class IngressSessionPool {
   }
 
   /**
-   * Media-only retention after a session close that produced a recording
-   * (Phase 1 video): destroy the READY pool, pending/active streams and any
+   * Media-only retention after a session close that produced a recording:
+   * destroy the READY pool, pending/active streams and any
    * in-flight media downloads IMMEDIATELY (same kill set as revokeSession),
    * but keep the session registered so `GET /media/artifacts/:id` stays
    * grant-authenticated for a short bounded window (bounded by the grant
@@ -385,23 +399,7 @@ export class IngressSessionPool {
     session.mediaOnly = true;
     session.mediaOnlyUntil = Math.min(Date.now() + retentionMs, session.cfg.grantExpiresAt);
     this.log({ event: "egress.session.media_retention", sessionId });
-    for (const conn of [...session.readyPool]) {
-      this.removeFromPool(session, conn);
-      conn.sock.destroy();
-    }
-    for (const sock of [...session.pendingStreams]) {
-      sock.destroy();
-    }
-    session.pendingStreams.clear();
-    for (const sock of [...session.activeStreams]) {
-      sock.destroy();
-    }
-    session.activeStreams.clear();
-    for (const sock of [...session.activeMediaStreams]) {
-      sock.destroy();
-    }
-    session.activeMediaStreams.clear();
-    this.notifyWaiters(session);
+    this.destroySessionStreams(session);
     const arm = (): void => {
       const remaining = session.mediaOnlyUntil - Date.now();
       if (remaining <= 0) {
