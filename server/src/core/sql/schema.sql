@@ -93,7 +93,7 @@ CREATE TABLE IF NOT EXISTS exclaves (
   -- Sudo gate: off by default (fail-closed); `always` policy, deny-all bins.
   -- `approve`/`lease` are admitted by the CHECK but unopened until the TODO.
   sudo_enabled INTEGER NOT NULL DEFAULT 0 CHECK (sudo_enabled IN (0,1)),
-  sudo_policy TEXT NOT NULL DEFAULT 'always' CHECK (sudo_policy IN ('always','approve','lease')),
+  sudo_policy TEXT NOT NULL DEFAULT 'always' CHECK (sudo_policy IN (${SUDO_POLICIES_SQL_LIST})),
   sudo_allowed_bins TEXT NOT NULL DEFAULT '[]',
   sudo_lease_expires_at TEXT,
 

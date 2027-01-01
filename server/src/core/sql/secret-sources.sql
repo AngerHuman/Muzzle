@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS ${table} (
   base_url TEXT,
   config_json TEXT NOT NULL DEFAULT '{}',
   credential_ref TEXT,
-  refresh_mode TEXT NOT NULL DEFAULT 'cache' CHECK (refresh_mode IN ('op','cache')),
+  refresh_mode TEXT NOT NULL DEFAULT 'cache' CHECK (refresh_mode IN (${REFRESH_MODES_SQL_LIST})),
   refresh_ttl_ms INTEGER,
   max_concurrent INTEGER NOT NULL DEFAULT 4,
   -- Modes a newly imported item receives. Existing rows keep their operator-set

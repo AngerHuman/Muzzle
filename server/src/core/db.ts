@@ -9,6 +9,8 @@ import {
   OPERATION_STATUSES,
   type OperationStatus,
 } from "@muzzle/protocol/operations";
+import { SUDO_POLICIES } from "@muzzle/protocol/sudo";
+import { OP_STATUSES, REFRESH_MODES, SECRET_EXCLAVE_SCOPES } from "@muzzle/protocol/vocabulary";
 import { parseArgsJson } from "./args";
 import {
   decryptSecretValue,
@@ -22,6 +24,26 @@ import opsLogSql from "./sql/ops-log.sql" with { type: "text" };
 import schemaSql from "./sql/schema.sql" with { type: "text" };
 import secretSourcesSql from "./sql/secret-sources.sql" with { type: "text" };
 import secretsSql from "./sql/secrets.sql" with { type: "text" };
+
+/**
+ * SQL single-quoted IN-list bodies DERIVED from the protocol vocabulary
+ * constants (SSOT-05, CR22-02) so the fresh-schema CHECK constraints cannot
+ * drift from the runtime vocabularies: a value added to a protocol constant
+ * lands in the CHECK constraint automatically. The schema/protocol parity
+ * test re-checks the rendered DDL at runtime. The historical migration ALTER
+ * strings later in this file stay frozen snapshots — they reproduce old
+ * builds' DDL exactly and must not be re-derived.
+ */
+function sqlStringList(values: readonly string[]): string {
+  return values.map((value) => `'${value}'`).join(",");
+}
+
+const OPERATION_STATUS_SQL_LIST = sqlStringList(OPERATION_STATUSES);
+const ACTIVE_OPERATION_STATUS_SQL_LIST = sqlStringList(ACTIVE_OPERATION_STATUSES);
+const OPS_LOG_STATUS_SQL_LIST = sqlStringList(OP_STATUSES);
+const REFRESH_MODES_SQL_LIST = sqlStringList(REFRESH_MODES);
+const SECRET_EXCLAVE_SCOPES_SQL_LIST = sqlStringList(SECRET_EXCLAVE_SCOPES);
+const SUDO_POLICIES_SQL_LIST = sqlStringList(SUDO_POLICIES);
 
 /**
  * Ops audit log: keeps 30 days of history per exclave (pruned by `ts` cutoff).
@@ -39,9 +61,16 @@ import secretsSql from "./sql/secrets.sql" with { type: "text" };
  * `traffic_tag:<value>` capability, so the two never overload each other.
  *
  * The DDL text itself lives in sql/ops-log.sql (CR19-03) so it reads as SQL;
- * the import is byte-exact with the inline template it replaces.
+ * the import is byte-exact with the inline template it replaces. The status
+ * CHECK list is a ${...} placeholder substituted here from the protocol
+ * OP_STATUSES vocabulary (CR22-02).
  */
-const OPS_LOG_SCHEMA = opsLogSql;
+function renderOpsLogSql(sql: string): string {
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token in sql/ops-log.sql
+  return sql.replaceAll("${OPS_LOG_STATUS_SQL_LIST}", OPS_LOG_STATUS_SQL_LIST);
+}
+
+const OPS_LOG_SCHEMA = renderOpsLogSql(opsLogSql);
 
 /**
  * `secret_sources` in its current layout: `kind` references `source_kinds`
@@ -49,12 +78,15 @@ const OPS_LOG_SCHEMA = opsLogSql;
  * a schema rebuild. The rebuild in `migrateSourceKindsTable` uses the same
  * builder, so the migrated table cannot drift from a fresh one.
  *
- * The DDL body lives in sql/secret-sources.sql with a `${table}` placeholder;
- * the substitution stays here in TS (CR19-03).
+ * The DDL body lives in sql/secret-sources.sql with `${table}` and
+ * `${REFRESH_MODES_SQL_LIST}` placeholders; the substitution stays here in TS
+ * (CR19-03, CR22-02).
  */
 function secretSourcesDdl(table: string): string {
   // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token as written in sql/secret-sources.sql
-  return secretSourcesSql.replaceAll("${table}", table);
+  const withTable = secretSourcesSql.replaceAll("${table}", table);
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token as written in sql/secret-sources.sql
+  return withTable.replaceAll("${REFRESH_MODES_SQL_LIST}", REFRESH_MODES_SQL_LIST);
 }
 
 /**
@@ -68,25 +100,16 @@ function secretSourcesDdl(table: string): string {
  * the approval gate. Existing rows keep their stored flags; only the DEFAULT
  * clause a column-less insert would receive changed.
  *
- * The DDL body lives in sql/secrets.sql with a `${table}` placeholder; the
- * substitution stays here in TS (CR19-03).
+ * The DDL body lives in sql/secrets.sql with `${table}` and
+ * `${SECRET_EXCLAVE_SCOPES_SQL_LIST}` placeholders; the substitution stays
+ * here in TS (CR19-03, CR22-02).
  */
 function secretsDdl(table: string): string {
   // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token as written in sql/secrets.sql
-  return secretsSql.replaceAll("${table}", table);
+  const withTable = secretsSql.replaceAll("${table}", table);
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token as written in sql/secrets.sql
+  return withTable.replaceAll("${SECRET_EXCLAVE_SCOPES_SQL_LIST}", SECRET_EXCLAVE_SCOPES_SQL_LIST);
 }
-
-/**
- * The operations status vocabularies as SQL lists, DERIVED from the protocol
- * constants (SSOT-05) so the fresh DDL cannot drift from the runtime
- * cascades: a status added to `@muzzle/protocol/operations` lands in the
- * CHECK constraint and the active-status index automatically. The
- * schema/protocol parity test re-checks the rendered DDL at runtime.
- */
-const OPERATION_STATUS_SQL_LIST = OPERATION_STATUSES.map((status) => `'${status}'`).join(",");
-const ACTIVE_OPERATION_STATUS_SQL_LIST = ACTIVE_OPERATION_STATUSES.map(
-  (status) => `'${status}'`,
-).join(",");
 
 /**
  * The fresh-database DDL, composed from sql/schema.sql (CR19-03): the static
@@ -108,6 +131,8 @@ function renderSchema(sql: string): string {
     ["${OPERATION_STATUS_SQL_LIST}", OPERATION_STATUS_SQL_LIST],
     // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token in sql/schema.sql
     ["${ACTIVE_OPERATION_STATUS_SQL_LIST}", ACTIVE_OPERATION_STATUS_SQL_LIST],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token in sql/schema.sql
+    ["${SUDO_POLICIES_SQL_LIST}", SUDO_POLICIES_SQL_LIST],
     // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token in sql/schema.sql
     ["${OPS_LOG_SCHEMA}", OPS_LOG_SCHEMA],
   ];

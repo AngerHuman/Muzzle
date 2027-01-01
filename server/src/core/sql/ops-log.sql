@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS ops_log (
   method TEXT,
   params TEXT,
   params_truncated INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL CHECK (status IN ('ok','err')),
+  status TEXT NOT NULL CHECK (status IN (${OPS_LOG_STATUS_SQL_LIST})),
   error_code TEXT,
   duration_ms INTEGER NOT NULL DEFAULT 0,
   source_id TEXT,

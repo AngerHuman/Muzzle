@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS ${table} (
   -- pre-existing rows), 'granted' allows only the exclaves holding a row in
   -- secret_exclave_grants, 'none' denies every exclave. New rows default to
   -- 'none' (deny-all): fail-closed until an admin grants access.
-  exclave_scope TEXT NOT NULL DEFAULT 'none' CHECK (exclave_scope IN ('all','granted','none')),
+  exclave_scope TEXT NOT NULL DEFAULT 'none' CHECK (exclave_scope IN (${SECRET_EXCLAVE_SCOPES_SQL_LIST})),
   note TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
