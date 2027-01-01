@@ -6,7 +6,7 @@
  * and the lifecycle are transport concerns, and `onAccept` runs BEFORE the TLS
  * handshake, so plain-TCP clients exercise the cap gate without speaking the
  * wire protocol at all. The full-handshake test is the only one that needs
- * the real `createHubPortsV2` ports (and a client certificate).
+ * the real `createTunnelHubPorts` ports (and a client certificate).
  */
 
 import type { Database } from "bun:sqlite";

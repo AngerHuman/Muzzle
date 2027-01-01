@@ -9,6 +9,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { NavigatorClient, NavigatorError } from "../src/features/browser/navigator-client";
+import {
+  NavigatorNavigateAnswerDto,
+  NavigatorReloadAnswerDto,
+} from "../src/features/browser/navigator-dto";
 import { startFakeNavigator } from "./browser-helpers";
 
 const TOKEN = "test-navigator-token";
@@ -22,6 +26,24 @@ async function expectNavError(promise: Promise<unknown>, code: string): Promise<
     return;
   }
   throw new Error(`expected a NavigatorError with code ${code}`);
+}
+
+/** Full validateOrThrow parity: exact message, status and code. */
+async function expectNavErrorFull(
+  promise: Promise<unknown>,
+  expected: { message: string; status: number; code: string },
+): Promise<void> {
+  try {
+    await promise;
+  } catch (err) {
+    expect(err).toBeInstanceOf(NavigatorError);
+    const navErr = err as NavigatorError;
+    expect(navErr.message).toBe(expected.message);
+    expect(navErr.status).toBe(expected.status);
+    expect(navErr.code).toBe(expected.code);
+    return;
+  }
+  throw new Error(`expected a NavigatorError ${JSON.stringify(expected)}`);
 }
 
 describe("NavigatorClient transport policy", () => {
@@ -409,6 +431,304 @@ describe("NavigatorClient response validation (F06 health + F14 response DTOs)",
       expect(res).toEqual({ ok: true, profileSaved: true });
     } finally {
       await fake.stop();
+    }
+  });
+});
+
+describe("NavigatorClient CR19-01: nested challenge DTO + validateOrThrow parity", () => {
+  const OPEN_INPUT = {
+    sessionId: "bs_cr19-1",
+    exclaveId: "ex-1",
+    token: "t".repeat(64),
+    grantExpiresAt: Date.now() + 60_000,
+    hubBootId: "boot-1",
+  };
+
+  const WELL_FORMED_NAVIGATE = {
+    ok: true,
+    url: "https://example.com/",
+    title: "T",
+    challenge: { detected: false, kind: null },
+  };
+
+  const VALID_ARTIFACT = {
+    artifactId: "a".repeat(32),
+    mimeType: "image/jpeg",
+    byteLength: 9,
+    sha256: "b".repeat(64),
+    expiresAt: Date.now() + 300_000,
+  };
+
+  test("reload refuses a malformed challenge with the exact reload error", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.reloadAnswer = { ...WELL_FORMED_NAVIGATE, challenge: { detected: "yes", kind: null } };
+      await expectNavErrorFull(client.reload("bs_cr19-1"), {
+        message: "navigator answered a malformed reload answer",
+        status: 502,
+        code: "malformed_response",
+      });
+      fake.reloadAnswer = {
+        ...WELL_FORMED_NAVIGATE,
+        challenge: { detected: false, kind: "bogus" },
+      };
+      await expectNavErrorFull(client.reload("bs_cr19-1"), {
+        message: "navigator answered a malformed reload answer",
+        status: 502,
+        code: "malformed_response",
+      });
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("snapshot refuses a malformed challenge with the exact snapshot error", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.snapshotAnswer = {
+        ok: true,
+        snapshot: "- heading",
+        challenge: { detected: false, kind: "bogus" },
+      };
+      await expectNavErrorFull(client.snapshot("bs_cr19-1"), {
+        message: "navigator answered a malformed snapshot answer",
+        status: 502,
+        code: "malformed_response",
+      });
+      // A missing challenge is malformed too (required on snapshot).
+      fake.snapshotAnswer = { ok: true, snapshot: "- heading" };
+      await expectNavErrorFull(client.snapshot("bs_cr19-1"), {
+        message: "navigator answered a malformed snapshot answer",
+        status: 502,
+        code: "malformed_response",
+      });
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("fill-secret refuses a malformed challenge when present, accepts it absent", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      // Nothing filled → the fake rides the fillOutcome challenge along.
+      fake.fillOutcome = { status: "no_form", challenge: { detected: false, kind: "bogus" } };
+      await expectNavErrorFull(client.fillSecret("bs_cr19-1", { expectedHost: "example.com" }), {
+        message: "navigator answered a malformed fill-secret answer",
+        status: 502,
+        code: "malformed_response",
+      });
+      // Absent challenge stays valid (version skew).
+      fake.fillOutcome = null;
+      const res = await client.fillSecret("bs_cr19-1", { expectedHost: "example.com" });
+      expect(res.ok).toBe(true);
+      expect(res.challenge).toBeUndefined();
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("navigate/reload pass an explicit screenshotUnchanged: false through (consumers check === true)", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.navigateAnswer = { ...WELL_FORMED_NAVIGATE, screenshotUnchanged: false };
+      const navigated = await client.navigate("bs_cr19-1", "https://example.com/");
+      expect(navigated.screenshotUnchanged).toBe(false);
+      fake.reloadAnswer = { ...WELL_FORMED_NAVIGATE, screenshotUnchanged: false };
+      const reloaded = await client.reload("bs_cr19-1");
+      expect(reloaded.screenshotUnchanged).toBe(false);
+      // true still passes through.
+      fake.navigateAnswer = { ...WELL_FORMED_NAVIGATE, screenshotUnchanged: true };
+      const unchanged = await client.navigate("bs_cr19-1", "https://example.com/");
+      expect(unchanged.screenshotUnchanged).toBe(true);
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("navigate tolerates unknown keys inside the nested download descriptor (stripped)", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.navigateAnswer = {
+        ...WELL_FORMED_NAVIGATE,
+        download: {
+          artifactId: "c".repeat(32),
+          filename: "report.pdf",
+          mimeType: "application/octet-stream",
+          byteLength: 1024,
+          sha256: "d".repeat(64),
+          expiresAt: Date.now() + 300_000,
+          futureField: "stripped",
+        },
+      };
+      const res = await client.navigate("bs_cr19-1", "https://example.com/");
+      expect(res.download).toEqual({
+        artifactId: "c".repeat(32),
+        filename: "report.pdf",
+        mimeType: "application/octet-stream",
+        byteLength: 1024,
+        sha256: "d".repeat(64),
+        expiresAt: expect.any(Number),
+      });
+      expect("futureField" in (res.download ?? {})).toBe(false);
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("screenshotArtifact keeps STRICT direct descriptor validation (unknown keys rejected)", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.screenshotArtifactAnswer = {
+        ok: true,
+        artifact: { ...VALID_ARTIFACT, futureField: "rejected" },
+      };
+      await expectNavErrorFull(client.screenshotArtifact("bs_cr19-1"), {
+        message: "navigator answered a malformed artifact descriptor",
+        status: 502,
+        code: "malformed_response",
+      });
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("screenshotArtifact validates only record.artifact and normalizes the answer to ok:true", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      // ok:false in the envelope is not validated — the method-specific
+      // contract returns {ok:true, artifact} for a well-formed descriptor.
+      fake.screenshotArtifactAnswer = { ok: false, artifact: VALID_ARTIFACT };
+      const res = await client.screenshotArtifact("bs_cr19-1");
+      expect(res.ok).toBe(true);
+      expect(res.artifact.artifactId).toBe("a".repeat(32));
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("closeSession keeps STRICT direct recording validation with its own message", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.closeAnswer = {
+        ok: true,
+        recording: { ...VALID_ARTIFACT, futureField: "rejected" },
+      };
+      await expectNavErrorFull(client.closeSession("bs_cr19-1"), {
+        message: "navigator answered a malformed recording descriptor",
+        status: 502,
+        code: "malformed_response",
+      });
+      // A malformed close answer keeps its own distinct message (the first
+      // close already removed the session, so re-open under a new id).
+      await client.openSession({ ...OPEN_INPUT, sessionId: "bs_cr19-2" });
+      fake.closeAnswer = { ok: true, profileSaved: "yes" };
+      await expectNavErrorFull(client.closeSession("bs_cr19-2"), {
+        message: "navigator answered a malformed close answer",
+        status: 502,
+        code: "malformed_response",
+      });
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("closeSession normalizes an ok:false answer to ok:true", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.closeAnswer = { ok: false, profileSaved: true };
+      const res = await client.closeSession("bs_cr19-1", { saveProfile: true });
+      expect(res).toEqual({ ok: true, profileSaved: true });
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("deleteProfile and fetchArtifactStream keep their exact bad_request errors", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      // deleteProfile validates synchronously (non-async method) — wrap so
+      // the throw surfaces as a rejected promise for the parity helper.
+      await expectNavErrorFull((async () => client.deleteProfile("bad id with spaces"))(), {
+        message: "malformed profile id",
+        status: 0,
+        code: "bad_request",
+      });
+      await expectNavErrorFull(client.fetchArtifactStream("bad id", "a".repeat(32)), {
+        message: "malformed artifact path",
+        status: 0,
+        code: "bad_request",
+      });
+      await expectNavErrorFull(
+        client.fetchArtifactStream("bs_cr19-1", "a".repeat(32), { range: "not-a-range" }),
+        {
+          message: "malformed Range header",
+          status: 0,
+          code: "bad_request",
+        },
+      );
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("navigate keeps its exact malformed-answer error (validateOrThrow parity)", async () => {
+    const fake = await startFakeNavigator(TOKEN);
+    try {
+      const client = new NavigatorClient(fake.url, TOKEN, 60_000, { allowInsecure: true });
+      await client.openSession(OPEN_INPUT);
+      fake.navigateAnswer = { ok: "yes", url: "https://example.com/", title: "T" };
+      await expectNavErrorFull(client.navigate("bs_cr19-1", "https://example.com/"), {
+        message: "navigator answered a malformed navigate answer",
+        status: 502,
+        code: "malformed_response",
+      });
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("shared-base first-error precedence: base fields report before the nested challenge", () => {
+    // The challenge field is declared LAST in the answer DTOs, preserving
+    // the pre-nested-DTO precedence (enclosing parse, then the challenge
+    // guard); reload inherits every field from the navigate base.
+    const badUrlAndChallenge = NavigatorReloadAnswerDto.validate({
+      ok: true,
+      url: 42,
+      title: "T",
+      challenge: { detected: "yes", kind: null },
+    });
+    expect(badUrlAndChallenge.ok).toBe(false);
+    if (!badUrlAndChallenge.ok) {
+      expect(badUrlAndChallenge.issues[0]?.path).toBe("url");
+    }
+    const badOkAndChallenge = NavigatorNavigateAnswerDto.validate({
+      ok: "yes",
+      url: "https://example.com/",
+      title: "T",
+      challenge: { detected: "yes", kind: null },
+    });
+    expect(badOkAndChallenge.ok).toBe(false);
+    if (!badOkAndChallenge.ok) {
+      expect(badOkAndChallenge.issues[0]?.path).toBe("ok");
     }
   });
 });

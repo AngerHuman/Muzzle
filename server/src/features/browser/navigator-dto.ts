@@ -54,7 +54,6 @@ import {
   ValidateNested,
   Validator,
 } from "@muzzle/validator";
-import { isRecord } from "../../core/validation";
 
 export interface NavigatorSessionOpen {
   sessionId: string;
@@ -353,17 +352,30 @@ export class NavigatorCloseAnswerDto extends Validator {
 }
 
 /**
- * F14: shared guard for the nested `challenge` object — the validator has no
- * nested-DTO decorator, so challenge-bearing answers check it after the
- * enclosing DTO parse. Fail-closed: anything outside the documented shape
- * (including `detected: true, kind: null` UNVERIFIABLE, which IS valid) is
- * rejected rather than cast.
+ * F14: the nested `challenge` object of a navigate/reload/snapshot/
+ * fill-secret answer. `detected: true, kind: null` is the UNVERIFIABLE
+ * state (the in-page scan could not run) — fail-closed, never a false
+ * "clean", and VALID. Tolerant (default) options like the enclosing answer
+ * DTOs: unknown keys are stripped for version skew, a malformed known
+ * field fails the parse closed.
+ */
+class NavigatorChallengeStateDto extends Validator {
+  @IsBoolean()
+  detected: boolean;
+
+  @IsIn(BROWSER_CHALLENGE_KINDS)
+  @IsString()
+  @IsNullable()
+  kind: BrowserChallengeKind | null;
+}
+
+/**
+ * F14: shared guard for the nested `challenge` object — delegates to
+ * NavigatorChallengeStateDto so the guard and the answer DTOs cannot
+ * drift; kept as an export for existing import paths.
  */
 export function isNavigatorChallengeState(value: unknown): value is NavigatorChallengeState {
-  if (!isRecord(value)) return false;
-  if (typeof value.detected !== "boolean") return false;
-  const kind = value.kind;
-  return kind === null || (BROWSER_CHALLENGE_KINDS as readonly unknown[]).includes(kind);
+  return NavigatorChallengeStateDto.validate(value).ok;
 }
 
 /**
@@ -486,6 +498,14 @@ export class NavigatorNavigateAnswerDto extends Validator {
   @Type(() => DownloadArtifactDescriptorDto)
   @IsOptional()
   download?: DownloadArtifactDescriptor;
+
+  // F14: the challenge/interstitial state of the final page. Declared LAST
+  // so a malformed known field above still reports before a malformed
+  // challenge (the pre-nested-DTO precedence: enclosing parse, then the
+  // challenge guard). Required — the navigator always answers it.
+  @ValidateNested()
+  @Type(() => NavigatorChallengeStateDto)
+  challenge: NavigatorChallengeState;
 }
 
 /**
@@ -513,6 +533,12 @@ export class NavigatorSnapshotAnswerDto extends Validator {
   @IsString()
   @IsOptional()
   modeEffective?: BrowserSnapshotMode;
+
+  // F14: the challenge/interstitial state of the snapshotted page.
+  // Required — the navigator always answers it.
+  @ValidateNested()
+  @Type(() => NavigatorChallengeStateDto)
+  challenge: NavigatorChallengeState;
 }
 
 export class NavigatorUrlAnswerDto extends Validator {
@@ -617,6 +643,14 @@ export class NavigatorFillSecretAnswerDto extends Validator {
 
   @IsIn(BROWSER_FILL_STATUSES)
   status: NavigatorFillStatus;
+
+  // F14: optional for version skew — an older navigator never sends it;
+  // when present it must be well-formed. @IsOptional sits at the bottom so
+  // an absent field short-circuits before the nested validation runs.
+  @ValidateNested()
+  @Type(() => NavigatorChallengeStateDto)
+  @IsOptional()
+  challenge?: NavigatorChallengeState;
 }
 
 export class NavigatorScreenshotAnswerDto extends Validator {

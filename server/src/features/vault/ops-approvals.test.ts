@@ -307,7 +307,7 @@ describe("secrets.get / secrets.inject approval gate", () => {
     expect(call.frame.type).toBe("ok");
 
     // Replicate the hub's exact audit write for a method without an audit
-    // hook (ports-v2 recordOp -> ordinaryAuditRow -> insertOpLog).
+    // hook (op-audit-recorder recordOp -> ordinaryAuditRow -> insertOpLog).
     const { outcome, startedAt, opId, method, params } = call.outcome as {
       outcome: { status: string; errorCode: string | null };
       startedAt: number;

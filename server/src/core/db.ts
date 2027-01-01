@@ -18,6 +18,10 @@ import {
   registerSecretKeyRing,
   type SecretKeyRing,
 } from "./secret-crypto";
+import opsLogSql from "./sql/ops-log.sql" with { type: "text" };
+import schemaSql from "./sql/schema.sql" with { type: "text" };
+import secretSourcesSql from "./sql/secret-sources.sql" with { type: "text" };
+import secretsSql from "./sql/secrets.sql" with { type: "text" };
 
 /**
  * Ops audit log: keeps 30 days of history per exclave (pruned by `ts` cutoff).
@@ -33,56 +37,24 @@ import {
  * `source_id` is external secret_sources provenance only; `traffic_tag`
  * (0.9.13) marks harness/test traffic advertised via the HELLO
  * `traffic_tag:<value>` capability, so the two never overload each other.
+ *
+ * The DDL text itself lives in sql/ops-log.sql (CR19-03) so it reads as SQL;
+ * the import is byte-exact with the inline template it replaces.
  */
-const OPS_LOG_SCHEMA = `
-CREATE TABLE IF NOT EXISTS ops_log (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts TEXT NOT NULL,
-  exclave_id TEXT NOT NULL,
-  session_id TEXT,
-  op_id INTEGER,
-  method TEXT,
-  params TEXT,
-  params_truncated INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL CHECK (status IN ('ok','err')),
-  error_code TEXT,
-  duration_ms INTEGER NOT NULL DEFAULT 0,
-  source_id TEXT,
-  traffic_tag TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_ops_log_ts ON ops_log(ts);
-CREATE INDEX IF NOT EXISTS idx_ops_log_exclave_id ON ops_log(exclave_id, id DESC);
-`;
+const OPS_LOG_SCHEMA = opsLogSql;
 
 /**
  * `secret_sources` in its current layout: `kind` references `source_kinds`
  * rather than a CHECK that names providers, so a new provider is a row and not
  * a schema rebuild. The rebuild in `migrateSourceKindsTable` uses the same
  * builder, so the migrated table cannot drift from a fresh one.
+ *
+ * The DDL body lives in sql/secret-sources.sql with a `${table}` placeholder;
+ * the substitution stays here in TS (CR19-03).
  */
 function secretSourcesDdl(table: string): string {
-  return `CREATE TABLE IF NOT EXISTS ${table} (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  kind TEXT NOT NULL REFERENCES source_kinds(kind),
-  base_url TEXT,
-  config_json TEXT NOT NULL DEFAULT '{}',
-  credential_ref TEXT,
-  refresh_mode TEXT NOT NULL DEFAULT 'cache' CHECK (refresh_mode IN ('op','cache')),
-  refresh_ttl_ms INTEGER,
-  max_concurrent INTEGER NOT NULL DEFAULT 4,
-  -- Modes a newly imported item receives. Existing rows keep their operator-set
-  -- modes; these columns are read by the import path only.
-  default_plain INTEGER NOT NULL DEFAULT 0 CHECK (default_plain IN (0,1)),
-  default_inject INTEGER NOT NULL DEFAULT 1 CHECK (default_inject IN (0,1)),
-  default_browser INTEGER NOT NULL DEFAULT 0 CHECK (default_browser IN (0,1)),
-  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
-  decryptable INTEGER NOT NULL DEFAULT 1 CHECK (decryptable IN (0,1)),
-  last_sync_at TEXT,
-  last_error TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);`;
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token as written in sql/secret-sources.sql
+  return secretSourcesSql.replaceAll("${table}", table);
 }
 
 /**
@@ -95,37 +67,13 @@ function secretSourcesDdl(table: string): string {
  * policy columns can no longer silently open inject/browser access or disable
  * the approval gate. Existing rows keep their stored flags; only the DEFAULT
  * clause a column-less insert would receive changed.
+ *
+ * The DDL body lives in sql/secrets.sql with a `${table}` placeholder; the
+ * substitution stays here in TS (CR19-03).
  */
 function secretsDdl(table: string): string {
-  return `CREATE TABLE IF NOT EXISTS ${table} (
-  id TEXT PRIMARY KEY,
-  key TEXT NOT NULL UNIQUE,
-  type TEXT NOT NULL DEFAULT 'text',
-  plain INTEGER NOT NULL DEFAULT 0 CHECK (plain IN (0,1)),
-  inject INTEGER NOT NULL DEFAULT 0 CHECK (inject IN (0,1)),
-  -- 0.10.0 PR 3: the Hub-side browser-fill mode (renamed from the never-
-  -- enforced \`rest\` placeholder by migrateSecretsRestToBrowser). The Hub
-  -- resolves the value and types it into the navigator itself; allowed_domains
-  -- is its domain policy (allowed_bins does not apply).
-  browser INTEGER NOT NULL DEFAULT 0 CHECK (browser IN (0,1)),
-  -- 0.10.0 PR 2: route plain/inject access through the unified operations
-  -- approval queue instead of serving the value synchronously (PR 3 extends
-  -- the gate to browser fill). 0.10.12 (SSOT-01): default 1 — a new secret
-  -- is approval-gated until an admin explicitly opts out, matching the DTO
-  -- default (absent requireApproval means true).
-  require_approval INTEGER NOT NULL DEFAULT 1 CHECK (require_approval IN (0,1)),
-  allowed_domains TEXT NOT NULL DEFAULT '[]',
-  allowed_bins TEXT NOT NULL DEFAULT '[]',
-  -- 0.10.8 T22: the per-exclave access scope. 'all' allows every exclave (the
-  -- legacy-grandfathered value migrateSecretsExclaveScope stamps on
-  -- pre-existing rows), 'granted' allows only the exclaves holding a row in
-  -- secret_exclave_grants, 'none' denies every exclave. New rows default to
-  -- 'none' (deny-all): fail-closed until an admin grants access.
-  exclave_scope TEXT NOT NULL DEFAULT 'none' CHECK (exclave_scope IN ('all','granted','none')),
-  note TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);`;
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token as written in sql/secrets.sql
+  return secretsSql.replaceAll("${table}", table);
 }
 
 /**
@@ -140,277 +88,33 @@ const ACTIVE_OPERATION_STATUS_SQL_LIST = ACTIVE_OPERATION_STATUSES.map(
   (status) => `'${status}'`,
 ).join(",");
 
-const SCHEMA = `
--- Policy layer: Muzzle's own authority (key, type, modes, scopes, note).
--- Values never live here: a key's value lives either in \`secret_values\`
--- (local store) or behind \`secret_bindings\` (external provider).
-${secretsDdl("secrets")}
+/**
+ * The fresh-database DDL, composed from sql/schema.sql (CR19-03): the static
+ * text rides in the .sql file so it reads and reviews as SQL, while every
+ * dynamic injection point — the parameterized table builders, the
+ * protocol-derived status lists (SSOT-05) and the ops-log block — is
+ * substituted here in TS. The rendered string is byte-identical to the
+ * inline template literal this replaces (verified against sqlite_master).
+ */
+function renderSchema(sql: string): string {
+  // Literal `${...}` placeholder tokens exactly as written in sql/schema.sql;
+  // the biome-ignores are required because these are intentional literals.
+  const substitutions: ReadonlyArray<readonly [string, string]> = [
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token in sql/schema.sql
+    ['${secretsDdl("secrets")}', secretsDdl("secrets")],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token in sql/schema.sql
+    ['${secretSourcesDdl("secret_sources")}', secretSourcesDdl("secret_sources")],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token in sql/schema.sql
+    ["${OPERATION_STATUS_SQL_LIST}", OPERATION_STATUS_SQL_LIST],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token in sql/schema.sql
+    ["${ACTIVE_OPERATION_STATUS_SQL_LIST}", ACTIVE_OPERATION_STATUS_SQL_LIST],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal placeholder token in sql/schema.sql
+    ["${OPS_LOG_SCHEMA}", OPS_LOG_SCHEMA],
+  ];
+  return substitutions.reduce((acc, [token, value]) => acc.replaceAll(token, value), sql);
+}
 
--- Local value store: one payload row per locally-stored secret.
--- External secrets have no row here (never a fake '{}').
--- 0.10.9 T23: data is envelope-encrypted when a master key is configured
--- (format in core/secret-crypto.ts); presence_json/uris_json are the NON-SECRET
--- summary of the payload, projected at write time so list/count endpoints
--- answer without decrypting. presence_json: {"type": <payload type|null>,
--- "fields": {<name>: 1|0}} (1 = non-empty string); uris_json: the payload's
--- uris array or '[]'.
-CREATE TABLE IF NOT EXISTS secret_values (
-  secret_id TEXT PRIMARY KEY REFERENCES secrets(id) ON DELETE CASCADE,
-  data TEXT NOT NULL,
-  presence_json TEXT NOT NULL DEFAULT '{}',
-  uris_json TEXT NOT NULL DEFAULT '[]',
-  updated_at TEXT NOT NULL
-);
-
--- Provider kinds this database has seen. A row, not a CHECK: adding a provider
--- used to mean rebuilding the secret_sources table, which is why every new
--- provider carried a migration. The foreign key still rejects an unknown kind
--- written by raw SQL or an older binary.
-CREATE TABLE IF NOT EXISTS source_kinds (
-  kind TEXT PRIMARY KEY
-);
-
--- Schema bookkeeping, so a future irreversible migration can be detected
--- instead of guessed by introspecting columns.
-CREATE TABLE IF NOT EXISTS schema_meta (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-
--- External secret sources (e.g. Bitwarden CLI, Vaultwarden).
-${secretSourcesDdl("secret_sources")}
-
--- External value bindings: links a policy row in \`secrets\` to an upstream item.
--- Values are never written here — only presence, URIs, and revision metadata.
-CREATE TABLE IF NOT EXISTS secret_bindings (
-  secret_id TEXT PRIMARY KEY REFERENCES secrets(id) ON DELETE CASCADE,
-  source_id TEXT NOT NULL REFERENCES secret_sources(id) ON DELETE RESTRICT,
-  external_ref TEXT NOT NULL,
-  -- Policy projection: what the closed secret-type vocabulary allows.
-  item_type TEXT NOT NULL,
-  -- What the provider actually reported. Kept so a coercion at bind time stays
-  -- reversible; policy never reads it.
-  provider_item_type TEXT,
-  -- The provider's own last read of this item; 0 with a healthy source means
-  -- this one item could not be decrypted (e.g. a missing org key).
-  decryptable INTEGER NOT NULL DEFAULT 1 CHECK (decryptable IN (0,1)),
-  presence_json TEXT NOT NULL DEFAULT '{}',
-  uris_json TEXT NOT NULL DEFAULT '[]',
-  revision TEXT,
-  external_updated_at TEXT,
-  external_deleted_at TEXT,
-  -- When the source stopped reporting the item (NULL = present). The row and
-  -- its policy are never auto-deleted; this only marks and dates the absence.
-  missing_since TEXT,
-  last_check_at TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  UNIQUE (source_id, external_ref)
-);
-CREATE INDEX IF NOT EXISTS idx_secret_bindings_source ON secret_bindings(source_id);
-
-CREATE TABLE IF NOT EXISTS exclaves (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  token_hash TEXT NOT NULL UNIQUE,
-  token_prefix TEXT NOT NULL,
-  cert_fingerprint TEXT UNIQUE,
-  base_url TEXT NOT NULL,
-  target TEXT NOT NULL,
-  artifact_path TEXT,
-  artifact_size INTEGER NOT NULL DEFAULT 0,
-  downloads INTEGER NOT NULL DEFAULT 0,
-  conflict_count INTEGER NOT NULL DEFAULT 0,
-  last_conflict_at TEXT,
-  created_at TEXT NOT NULL,
-  revoked_at TEXT,
-  last_seen_at TEXT,
-  last_pins_hash TEXT,
-  last_posture_json TEXT,
-  last_posture_at TEXT,
-  -- The Attest binaryVersion last attested (a product SemVer). Software
-  -- telemetry only: nothing gates on it, the console shows a soft "outdated"
-  -- badge when the binary is older than the Hub. NULL = never attested one.
-  binary_version TEXT,
-  -- Sudo gate: off by default (fail-closed); \`always\` policy, deny-all bins.
-  -- \`approve\`/\`lease\` are admitted by the CHECK but unopened until the TODO.
-  sudo_enabled INTEGER NOT NULL DEFAULT 0 CHECK (sudo_enabled IN (0,1)),
-  sudo_policy TEXT NOT NULL DEFAULT 'always' CHECK (sudo_policy IN ('always','approve','lease')),
-  sudo_allowed_bins TEXT NOT NULL DEFAULT '[]',
-  sudo_lease_expires_at TEXT,
-
-  -- Self-update (docs/design/self-update.md). \`artifact_path\`/\`artifact_size\`
-  -- above stay the downloadable artifact; these describe it. A row whose
-  -- \`artifact_version\` is NULL predates release metadata, so it is never
-  -- offered by update.check — the Hub cannot label a binary it did not build.
-  artifact_version TEXT,
-  artifact_sha256 TEXT,
-  -- The client certificate the offered artifact carries (its own identity).
-  artifact_cert_fingerprint TEXT,
-  -- Set by an operator rollback so an exclave accepts a lower version once.
-  artifact_allow_downgrade INTEGER NOT NULL DEFAULT 0 CHECK (artifact_allow_downgrade IN (0,1)),
-  -- One step back: the artifact offered before the last update.
-  previous_artifact_path TEXT,
-  previous_artifact_version TEXT,
-  previous_artifact_sha256 TEXT,
-  previous_artifact_size INTEGER NOT NULL DEFAULT 0,
-  previous_artifact_cert_fingerprint TEXT,
-  -- Dual fingerprint. \`cert_fingerprint\` above is the current identity and is
-  -- always accepted; \`next_cert_fingerprint\` is accepted and promoted to
-  -- current by its first successful handshake; \`previous_cert_fingerprint\`
-  -- stays accepted until \`previous_cert_expires_at\`, so rolling back to the
-  -- .prev binary on a host still connects.
-  next_cert_fingerprint TEXT,
-  previous_cert_fingerprint TEXT,
-  previous_cert_expires_at TEXT
-);
-
--- 0.10.8 T22: per-exclave grants for secrets whose exclave_scope is
--- 'granted'. Enforcement reads this table ONLY when the scope is 'granted';
--- 'all' and 'none' ignore it. Both foreign keys CASCADE: deleting a secret
--- or an exclave removes its grants, so no orphaned access can outlive either
--- row (fail-closed).
-CREATE TABLE IF NOT EXISTS secret_exclave_grants (
-  secret_id TEXT NOT NULL REFERENCES secrets(id) ON DELETE CASCADE,
-  exclave_id TEXT NOT NULL REFERENCES exclaves(id) ON DELETE CASCADE,
-  created_at TEXT NOT NULL,
-  PRIMARY KEY (secret_id, exclave_id)
-);
-CREATE INDEX IF NOT EXISTS idx_secret_exclave_grants_exclave ON secret_exclave_grants(exclave_id);
-
-CREATE TABLE IF NOT EXISTS sessions (
-  id TEXT PRIMARY KEY,
-  exclave_id TEXT NOT NULL REFERENCES exclaves(id) ON DELETE CASCADE,
-  connected_at TEXT NOT NULL,
-  disconnected_at TEXT,
-  last_heartbeat_at TEXT NOT NULL,
-  remote_addr TEXT,
-  user_agent TEXT,
-  close_reason TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_sessions_exclave ON sessions(exclave_id, connected_at DESC);
-CREATE INDEX IF NOT EXISTS idx_sessions_open ON sessions(disconnected_at) WHERE disconnected_at IS NULL;
-
-CREATE TABLE IF NOT EXISTS admin_sessions (
-  token_hash TEXT PRIMARY KEY,
-  user_name TEXT NOT NULL,
-  role TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_admin_sessions_expiry ON admin_sessions(expires_at);
-
--- 0.10.0 PR 1: the unified async-operations table (docs/design/operations.md).
--- The single source of truth for an operation's lifecycle and human decision;
--- capability adapters (sudo, secrets, browser — PR 2/3) project onto it
--- through the operations service, never through their own approval tables.
--- kind carries only CHECK (length(kind) > 0): the allowed enum is validated
--- at the DTO surfaces (@muzzle/protocol/operations OPERATION_KINDS), so a new
--- kind is a list extension, never a table rebuild. exclave_id deliberately
--- has no foreign key (like ops_log): the audit must outlive a hard-deleted
--- exclave, and the revoke route cancels the exclave's active rows explicitly.
--- NO secrets, grants or revealed values ever live here: details_json is
--- sanitized non-secret metadata only.
-CREATE TABLE IF NOT EXISTS operations (
-  id TEXT PRIMARY KEY,
-  exclave_id TEXT NOT NULL,
-  session_id TEXT,
-  kind TEXT NOT NULL CHECK (length(kind) > 0),
-  requires_approval INTEGER NOT NULL DEFAULT 0 CHECK (requires_approval IN (0,1)),
-  idempotency_key TEXT,
-  request_hash TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN (${OPERATION_STATUS_SQL_LIST})),
-  summary TEXT NOT NULL,
-  details_json TEXT NOT NULL DEFAULT '{}',
-  policy_meta_json TEXT,
-  decision_actor TEXT,
-  decision_note TEXT,
-  decided_at TEXT,
-  error_code TEXT,
-  error_message TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  expires_at TEXT,
-  consumed_at TEXT
-);
--- The approval queue: pending human decisions, oldest first.
-CREATE INDEX IF NOT EXISTS idx_operations_queue
-  ON operations(status, created_at DESC) WHERE requires_approval = 1;
-CREATE INDEX IF NOT EXISTS idx_operations_exclave ON operations(exclave_id, created_at DESC);
--- Newest-first listing and the retention prune both lead with created_at;
--- the id tiebreaks a shared millisecond exactly like the keyset cursor.
-CREATE INDEX IF NOT EXISTS idx_operations_created ON operations(created_at DESC, id DESC);
--- The expiry sweeper and lazy expiry lead with the status filter.
-CREATE INDEX IF NOT EXISTS idx_operations_expiry
-  ON operations(expires_at) WHERE status IN (${ACTIVE_OPERATION_STATUS_SQL_LIST});
--- The PERMANENT idempotency guard (not partial active-only): a delayed retry
--- after consumed/denied must never create a second operation. The key is
--- freed only by the 30-day terminal retention prune.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_operations_idem
-  ON operations(exclave_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
-
--- 0.10.0 PR 2: the thin sudo projection of an operation. The lifecycle and
--- the human decision live in operations; this table carries only the
--- execution context (written at request time) and the post-claim telemetry
--- (written by sudo.report). The signed grant (payload/sig) is NEVER stored:
--- it is minted at claim time and rides only the wire response. No foreign
--- key on exclaves (like ops_log): the audit outlives a hard-deleted
--- exclave; operation_id cascades with its operations row.
-CREATE TABLE IF NOT EXISTS sudo_executions (
-  operation_id TEXT PRIMARY KEY REFERENCES operations(id) ON DELETE CASCADE,
-  host_id TEXT NOT NULL,
-  caller_uid INTEGER NOT NULL CHECK (caller_uid > 0),
-  profile TEXT,
-  command TEXT NOT NULL,
-  exec_path TEXT NOT NULL,
-  binary_sha256 TEXT NOT NULL,
-  args_json TEXT NOT NULL DEFAULT '[]',
-  cwd TEXT NOT NULL,
-  reason TEXT NOT NULL,
-  timeout_ms INTEGER NOT NULL,
-  jti TEXT UNIQUE,
-  grant_expires_at TEXT,
-  exit_code INTEGER,
-  signal TEXT,
-  duration_ms INTEGER,
-  stdout_bytes INTEGER,
-  stderr_bytes INTEGER,
-  truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0,1)),
-  output_sha256 TEXT,
-  reported_at TEXT
-);
-
--- Phase 1 persistent browser profiles (docs/design/navigator.md). Hub-side
--- METADATA ONLY: the profile bytes (cookies, storage) live on the navigator's
--- dedicated volume, never here. exclave_id deliberately has no foreign key
--- (like ops_log): the exclave delete/revoke routes cascade explicitly so they
--- can enumerate the rows before deleting them and drive the navigator-side
--- deletion. Timestamps are epoch milliseconds.
-CREATE TABLE IF NOT EXISTS browser_profiles (
-  id TEXT PRIMARY KEY,
-  exclave_id TEXT NOT NULL,
-  name TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  last_used_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL,
-  UNIQUE(exclave_id, name)
-);
-CREATE INDEX IF NOT EXISTS idx_browser_profiles_exclave ON browser_profiles(exclave_id);
-CREATE INDEX IF NOT EXISTS idx_browser_profiles_expiry ON browser_profiles(expires_at);
-
--- Which secret KEYS a profile has filled from (key names only, never values).
--- Populated by recordFillSecret when a profile-bound session fills a secret;
--- read by the secret/source cascades to find the profiles a credential
--- change must revoke. Cascades on the profile row delete.
-CREATE TABLE IF NOT EXISTS browser_profile_secrets (
-  profile_id TEXT NOT NULL REFERENCES browser_profiles(id) ON DELETE CASCADE,
-  secret_key TEXT NOT NULL,
-  PRIMARY KEY (profile_id, secret_key)
-);
-CREATE INDEX IF NOT EXISTS idx_browser_profile_secrets_key ON browser_profile_secrets(secret_key);
-
-${OPS_LOG_SCHEMA}
-`;
+const SCHEMA = renderSchema(schemaSql);
 
 /**
  * Brings pre-typed databases up to the current shape: adds the typed columns

@@ -8,15 +8,15 @@ import type { ExclaveEventPort } from "../../core/ops";
 import type { Auth } from "../auth";
 import { CLOSE_CODES } from "./close";
 import type { ExclaveOpsHandler } from "./ports";
-import { createHubPortsV2 } from "./ports-v2";
 import type { Hub } from "./service";
+import { createTunnelHubPorts } from "./tunnel-ports";
 
 /**
  * Exclave transport (v2): a thin adapter over `@muzzle/tunnel`. The listener
  * is `createBunListener` (Bun.listen + mutual TLS), the protocol is
  * `createHubServer` (handshake, slot arbitration, op dispatch) and the
  * domain translation — fingerprint lookup, session rows, ops — lives in
- * `createHubPortsV2` (`./ports-v2`), which wraps the `Hub` domain object.
+ * `createTunnelHubPorts` (`./tunnel-ports`), which wraps the `Hub` domain object.
  *
  * What stays in this file are the responsibilities that predate the tunnel:
  * the pre-auth caps. `onAccept` runs on `open`, BEFORE the TLS handshake,
@@ -35,7 +35,7 @@ export interface ExclaveTcpTransportDeps {
   auth: Auth;
   db: Database;
   /**
-   * The hub domain object. `createHubPortsV2` wraps it — together with
+   * The hub domain object. `createTunnelHubPorts` wraps it — together with
    * `auth`, `db`, `config` and `ops` — into the tunnel's auth/ops/notify
    * ports.
    */
@@ -57,9 +57,9 @@ export interface ExclaveTcpTransportDeps {
   maxConnections: number;
   /** Per-IP cap on open sockets; keep generous behind NAT. */
   maxPerIp: number;
-  /** Server configuration: the heartbeat interval and the ports-v2 limits. */
+  /** Server configuration: the heartbeat interval and the tunnel-ports limits. */
   config: ServerConfig;
-  /** The ops handler built in `app.ts`; ports-v2 reuses its `handle()` as-is. */
+  /** The ops handler built in `app.ts`; the tunnel ports reuse its `handle()` as-is. */
   ops: ExclaveOpsHandler;
   /**
    * Op methods allowed as the first frame pre-HELLO (the installer's one-shot
@@ -98,12 +98,12 @@ export class ExclaveTcpTransport implements ExclaveEventPort {
   constructor(private readonly deps: ExclaveTcpTransportDeps) {}
 
   /**
-   * Builds the listener + the hub server (the ports from `createHubPortsV2`),
+   * Builds the listener + the hub server (the ports from `createTunnelHubPorts`),
    * binds, and returns the bound port. One listener, one port: no feature
    * flag, no second transport.
    */
   async start(): Promise<number> {
-    const ports = createHubPortsV2({
+    const ports = createTunnelHubPorts({
       auth: this.deps.auth,
       db: this.deps.db,
       hub: this.deps.hub,

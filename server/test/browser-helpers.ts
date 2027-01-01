@@ -109,6 +109,12 @@ export interface FakeNavigator {
    */
   malformedArtifact: boolean;
   /**
+   * F14 tests: when set, the screenshot-artifact route answers 200 with
+   * this body instead of the well-formed default (strict descriptor
+   * unknown-key / ok-normalization tests).
+   */
+  screenshotArtifactAnswer: Record<string, unknown> | null;
+  /**
    * When set, the close route answers 500 without recording the call
    * (fail-closed teardown tests: the local teardown must not depend on the
    * navigator close succeeding).
@@ -227,6 +233,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     failActCode: null as string | null,
     failScreenshotCode: null as string | null,
     malformedArtifact: false,
+    screenshotArtifactAnswer: null as Record<string, unknown> | null,
     failClose: false,
     closeRecording: null as MediaArtifactDescriptor | null,
     challengeState: null as { detected: boolean; kind: string | null } | null,
@@ -529,6 +536,9 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
                 { status: 500 },
               );
             }
+            if (state.screenshotArtifactAnswer !== null) {
+              return Response.json(state.screenshotArtifactAnswer);
+            }
             if (state.malformedArtifact) {
               // Well-formed envelope, malformed descriptor (bad id shape).
               return Response.json({
@@ -748,6 +758,12 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set malformedArtifact(v: boolean) {
       state.malformedArtifact = v;
+    },
+    get screenshotArtifactAnswer() {
+      return state.screenshotArtifactAnswer;
+    },
+    set screenshotArtifactAnswer(v: Record<string, unknown> | null) {
+      state.screenshotArtifactAnswer = v;
     },
     get failClose() {
       return state.failClose;

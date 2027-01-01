@@ -15,9 +15,9 @@
  * - The domain is reused as-is: `notifyPort.onAdmitted` calls `hub.admit()`,
  *   which creates the session row, installs the slot and broadcasts
  *   `exclave.connected`. Ops go through `deps.ops.handle()` with the audit
- *   row recorded by the shared `OpAuditRecorder` below — the single place
- *   for live ops recording, delegating to feature-owned audit policies when
- *   the composed descriptor declares one for the method.
+ *   row recorded by the shared `OpAuditRecorder` (op-audit-recorder.ts) —
+ *   the single place for live ops recording, delegating to feature-owned
+ *   audit policies when the composed descriptor declares one for the method.
  * - Enroll/drain ports stay unwired: the kernel-plane traffic has no domain
  *   counterpart yet. The event-ack port IS wired: an `EventAck` refreshes
  *   the live connection's liveness and reaches `deps.onEventAck`.
@@ -63,21 +63,8 @@ import {
 import type { ServerConfig } from "../../core/config";
 import type { AppContext } from "../../core/context";
 import { appContext, newRequestId } from "../../core/context";
-import type {
-  ExclaveOpsDescriptor,
-  OpAuditContext,
-  OpAuditEmit,
-  OpAuditPolicy,
-  OpAuditRow,
-  OpOutcome,
-  OpsPeer,
-} from "../../core/ops";
-import {
-  clampOpRequestBytes,
-  clampOpResultBytes,
-  OP_SEND_FAILED_ERROR_CODE,
-  ordinaryAuditRow,
-} from "../../core/ops";
+import type { OpOutcome, OpsPeer } from "../../core/ops";
+import { clampOpRequestBytes, clampOpResultBytes, OP_SEND_FAILED_ERROR_CODE } from "../../core/ops";
 import { isRecord } from "../../core/validation";
 import type { Auth } from "../auth";
 import {
@@ -91,14 +78,14 @@ import {
   updateExclaveBinaryVersion,
   updateExclavePosture,
 } from "../exclaves";
-import { insertOpLog } from "../logs";
 import { OPS_ERROR_CODES } from "../vault";
 import { CLOSE_CODES, closeReasonFor } from "./close";
+import { OpAuditRecorder } from "./op-audit-recorder";
 import type { ExclaveConnection, ExclaveIdentity, ExclaveOpsHandler } from "./ports";
 import type { Hub } from "./service";
 import type { CloseReason } from "./types";
 
-export interface HubPortsV2Deps {
+export interface TunnelHubPortsDeps {
   auth: Auth;
   db: Database;
   hub: Hub;
@@ -170,7 +157,7 @@ function parseTrafficTag(capabilities: readonly string[]): string | null {
   return null;
 }
 
-export interface HubPortsV2 {
+export interface TunnelHubPorts {
   authPort: HubAuthPort;
   opsPort: HubOpsPort;
   notifyPort: HubNotifyPort;
@@ -237,12 +224,6 @@ function opTimeoutMessage(deadlineMs: number): string {
   return `Operation timed out after ${deadlineMs}ms.`;
 }
 
-/**
- * The domain-side connection over a tunnel. The hub domain only ever sees
- * the `ExclaveConnection` port surface; this object translates the JSON
- * frames the ops handler emits into wire messages, and maps domain close
- * reasons back onto wire close codes.
- */
 /**
  * T17: one in-flight op invocation. Every dispatch gets its own invocation
  * object and the handler answers through a responder bound to THIS
@@ -569,123 +550,7 @@ class TunnelExclaveConnection implements ExclaveConnection {
   }
 }
 
-/**
- * The single place every op audit row is inserted and broadcast — shared by
- * `onOp` and `onEphemeralOp` and by feature-owned audit hooks, which the
- * recorder delegates to when the composed descriptor declares one for the
- * op's method. Neutral: it names no feature methods. A hook replaces the
- * ordinary row with the rows its `onOp` returns (zero suppresses); a throw
- * falls back to the ordinary row and never breaks the op response. Rows a
- * hook emits outside an op call (timers, teardown) go through the same path
- * via the `emit` handed to every hook call.
- */
-class OpAuditRecorder {
-  private readonly policies: Readonly<Record<string, OpAuditPolicy>>;
-
-  constructor(
-    private readonly db: Database,
-    private readonly hub: Hub,
-    descriptor: ExclaveOpsDescriptor,
-  ) {
-    this.policies = descriptor.auditPolicies ?? {};
-  }
-
-  /** The one insert + broadcast every audit row goes through; never throws. */
-  private insert(entry: {
-    ts: string;
-    exclaveId: string;
-    sessionId: string | null;
-    method: string;
-    row: OpAuditRow;
-    sourceId?: string | null;
-    trafficTag?: string | null;
-  }): void {
-    try {
-      const record = insertOpLog(this.db, {
-        ts: entry.ts,
-        exclaveId: entry.exclaveId,
-        sessionId: entry.sessionId,
-        opId: entry.row.opId,
-        method: entry.method,
-        params: entry.row.params,
-        status: entry.row.status,
-        errorCode: entry.row.errorCode,
-        durationMs: entry.row.durationMs,
-        sourceId: entry.sourceId ?? null,
-        trafficTag: entry.trafficTag ?? null,
-      });
-      this.hub.broadcastLogEntry(record);
-    } catch (error) {
-      console.warn("[ops-log] failed to record op:", (error as Error).message);
-    }
-  }
-
-  /**
-   * Records one settled op. Methods with no hook record exactly as before; a
-   * method with a hook records the rows the hook returns instead.
-   */
-  recordOp(ctx: OpAuditContext, ts: string): void {
-    const policy = this.policies[ctx.method];
-    let rows: OpAuditRow[];
-    if (policy === undefined) {
-      rows = [ordinaryAuditRow(ctx)];
-    } else {
-      // Rows the hook emits later (its timers) land in this op's session.
-      const emit: OpAuditEmit = (method, row) =>
-        this.insert({
-          ts: new Date().toISOString(),
-          exclaveId: ctx.exclaveId,
-          sessionId: ctx.sessionId,
-          method,
-          row,
-          sourceId: ctx.outcome.sourceId,
-          trafficTag: ctx.trafficTag ?? null,
-        });
-      try {
-        rows = policy.onOp(ctx, emit);
-      } catch (error) {
-        console.warn(
-          `[ops-log] audit hook for ${ctx.method} threw; recording the ordinary row:`,
-          (error as Error).message,
-        );
-        rows = [ordinaryAuditRow(ctx)];
-      }
-    }
-    for (const row of rows) {
-      this.insert({
-        ts,
-        exclaveId: ctx.exclaveId,
-        sessionId: ctx.sessionId,
-        method: ctx.method,
-        row,
-        sourceId: ctx.outcome.sourceId,
-        trafficTag: ctx.trafficTag ?? null,
-      });
-    }
-  }
-
-  /**
-   * Session-end notification (close, supersede, evict, shutdown). One hook
-   * object may be registered under several method keys; each distinct hook is
-   * notified once. A throwing hook never breaks teardown.
-   */
-  notifySessionEnd(exclaveId: string, sessionId: string | null, reason: string): void {
-    const emit: OpAuditEmit = (method, row) =>
-      this.insert({ ts: new Date().toISOString(), exclaveId, sessionId, method, row });
-    const seen = new Set<OpAuditPolicy>();
-    for (const policy of Object.values(this.policies)) {
-      if (policy.onTeardown === undefined || seen.has(policy)) continue;
-      seen.add(policy);
-      try {
-        policy.onTeardown({ exclaveId, sessionId, reason }, emit);
-      } catch (error) {
-        console.warn("[ops-log] audit hook threw on session end:", (error as Error).message);
-      }
-    }
-  }
-}
-
-export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
+export function createTunnelHubPorts(deps: TunnelHubPortsDeps): TunnelHubPorts {
   const { config, db, hub, ops } = deps;
 
   // The shared audit recorder: one insert + broadcast path for every op row,

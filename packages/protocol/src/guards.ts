@@ -2,7 +2,7 @@
  * Shared runtime type guards — the SINGLE owner of the small `is*` predicates
  * that protocol consumers (and the Hub, the exclave clients, the navigator)
  * used to re-declare locally in execd.ts, sudo.ts, host-state.ts,
- * clients/basic and the Hub's ports-v2.
+ * clients/basic and the Hub's tunnel-ports.
  *
  * `isRecord` itself is re-exported from @muzzle/validator (the one
  * implementation every DTO compile already uses), so a "plain JSON object"
