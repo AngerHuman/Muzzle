@@ -4,7 +4,13 @@
  * Pure functions — no browser harness needed.
  */
 import { describe, expect, test } from "bun:test";
-import { isBrowserChromeShortcut, isNativePickerInputType } from "./native-ui";
+import {
+  composeCombo,
+  isBrowserChromeShortcut,
+  isDeniedChromeCombo,
+  isNativePickerInputType,
+  normalizeModifierKey,
+} from "./native-ui";
 
 describe("isBrowserChromeShortcut — denied combos (round-3 E02/E04)", () => {
   test("the observed wedge keys are denied", () => {
@@ -152,6 +158,82 @@ describe("isNativePickerInputType (round-3 E23)", () => {
       "",
     ]) {
       expect(isNativePickerInputType(type)).toBe(false);
+    }
+  });
+});
+
+describe("composeCombo — stateful held-modifier composition (HITP Phase 1)", () => {
+  test("key_down(Control) then key_down(w) composes the denied control|w combo", () => {
+    // The stateful bypass the atomic press check cannot see.
+    expect(composeCombo(["Control"], "w")).toBe("control|w");
+    expect(isDeniedChromeCombo(composeCombo(["Control"], "w") as string)).toBe(true);
+    expect(composeCombo(["Control"], "t")).toBe("control|t");
+    expect(composeCombo(["Control"], "n")).toBe("control|n");
+  });
+
+  test("held modifiers union with modifiers spelled inside the key string", () => {
+    expect(composeCombo(["Control"], "Shift+w")).toBe("control+shift|w");
+    expect(composeCombo(["Shift"], "Control+w")).toBe("control+shift|w");
+    expect(isDeniedChromeCombo(composeCombo(["Control"], "Shift+w") as string)).toBe(true);
+  });
+
+  test("Shift combos compose but stay allowed unless the denylist lists them", () => {
+    expect(composeCombo(["Shift"], "w")).toBe("shift|w");
+    expect(isDeniedChromeCombo(composeCombo(["Shift"], "w") as string)).toBe(false);
+    expect(composeCombo(["Control", "Shift"], "w")).toBe("control+shift|w");
+    expect(isDeniedChromeCombo(composeCombo(["Control", "Shift"], "w") as string)).toBe(true);
+    expect(composeCombo(["Control", "Shift"], "t")).toBe("control+shift|t");
+    expect(isDeniedChromeCombo(composeCombo(["Control", "Shift"], "t") as string)).toBe(true);
+  });
+
+  test("a modifier key itself composes to a non-denied combo", () => {
+    expect(composeCombo([], "Control")).toBe("|control");
+    expect(isDeniedChromeCombo(composeCombo([], "Control") as string)).toBe(false);
+    expect(composeCombo(["Shift"], "Control")).toBe("shift|control");
+    expect(isDeniedChromeCombo(composeCombo(["Shift"], "Control") as string)).toBe(false);
+  });
+
+  test("held modifier aliases normalize (Ctrl/Cmd/win) and unknown held keys are ignored", () => {
+    expect(composeCombo(["Ctrl"], "w")).toBe("control|w");
+    expect(composeCombo(["cmd"], "w")).toBe("meta|w");
+    expect(composeCombo(["not-a-modifier"], "w")).toBe("|w");
+    expect(isDeniedChromeCombo(composeCombo(["not-a-modifier"], "w") as string)).toBe(false);
+  });
+
+  test("unparseable keys return null (not denied here)", () => {
+    expect(composeCombo([], "")).toBeNull();
+    expect(composeCombo([], "   ")).toBeNull();
+    expect(composeCombo([], "Control+UnknownMod+w")).toBeNull();
+    expect(composeCombo(["Control"], "")).toBeNull();
+  });
+
+  test("normalizeModifierKey recognizes the modifier aliases only", () => {
+    expect(normalizeModifierKey("Control")).toBe("control");
+    expect(normalizeModifierKey("ctrl")).toBe("control");
+    expect(normalizeModifierKey(" Shift ")).toBe("shift");
+    expect(normalizeModifierKey("Alt")).toBe("alt");
+    expect(normalizeModifierKey("Meta")).toBe("meta");
+    expect(normalizeModifierKey("Cmd")).toBe("meta");
+    expect(normalizeModifierKey("w")).toBeNull();
+    expect(normalizeModifierKey("F12")).toBeNull();
+    expect(normalizeModifierKey("")).toBeNull();
+  });
+
+  test("with no held modifiers composeCombo matches the atomic press check", () => {
+    for (const key of [
+      "Control+t",
+      "Control+w",
+      "Control+Shift+w",
+      "Alt+F4",
+      "Control+plus",
+      "Control++",
+      "F6",
+      "Alt+Home",
+      "w",
+      "Shift+w",
+    ]) {
+      const combo = composeCombo([], key);
+      expect(combo !== null && isDeniedChromeCombo(combo)).toBe(isBrowserChromeShortcut(key));
     }
   });
 });

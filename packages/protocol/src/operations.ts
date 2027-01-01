@@ -32,6 +32,7 @@ export const OPERATION_KINDS = [
   "secret.plain",
   "secret.inject",
   "secret.browser",
+  "browser.takeover",
 ] as const;
 export type OperationKind = (typeof OPERATION_KINDS)[number];
 

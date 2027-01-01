@@ -45,7 +45,16 @@ import {
   type EditableStash,
   editableContentOp,
 } from "./editable-content";
-import { isBrowserChromeShortcut, isNativePickerInputType } from "./native-ui";
+import {
+  gateMouseClick,
+  gateMouseDown,
+  gateMouseMove,
+  gateMouseUp,
+  heldModifierSpellings,
+  type InputGateState,
+  isShortcutDenied,
+} from "./input-gate";
+import { isNativePickerInputType } from "./native-ui";
 import {
   type RevealScanRequest,
   type RevealScanResult,
@@ -848,6 +857,15 @@ export interface Session {
    * (createDownloadsDir). Removed at teardown like the video dir.
    */
   downloadsDir: string | null;
+  /**
+   * HITP Phase 1: the shared low-level input gate state — every currently-held
+   * key and mouse button, tracked so a stateful combo (key_down("Control")
+   * then key_down("w")) is refused like the atomic press combo and stuck
+   * inputs can be lifted (releaseHeldInput). Initialized at session open;
+   * dies with the session. The browser_act raw mouse paths (click_at/drag)
+   * dispatch through the same gate helpers.
+   */
+  inputGate: InputGateState;
 }
 
 /**
@@ -2682,8 +2700,11 @@ export async function executeActAction(
       // input dispatch for the full 30 s action timeout. Refuse them
       // FAST with a structured code instead — fail-closed for the
       // page-confinement invariant (a refused shortcut can never open
-      // or close a tab/window or focus the address bar).
-      if (isBrowserChromeShortcut(key)) {
+      // or close a tab/window or focus the address bar). The check runs
+      // through the shared input gate (HITP Phase 1): the held-modifier
+      // composition refuses a stateful combo exactly like the atomic
+      // one (with no held modifiers the two are identical).
+      if (isShortcutDenied(heldModifierSpellings(session.inputGate), key)) {
         throw new NavigatorError(
           "key targets native browser UI (tab/window management, tab switching, zoom or chrome focus); browser-chrome shortcuts are unsupported",
           "act_native_shortcut",
@@ -2729,8 +2750,10 @@ export async function executeActAction(
       }
       // page.mouse.click takes viewport coordinates and has no per-call
       // timeout option; the shared `run` wrapper bounds it with
-      // ACT_TIMEOUT_MS + the backstop taint like every other action.
-      await run("click_at", () => session.page.mouse.click(x, y));
+      // ACT_TIMEOUT_MS + the backstop taint like every other action. The
+      // dispatch runs through the shared input gate (HITP Phase 1) — with no
+      // button argument it is byte-identical to the direct call.
+      await run("click_at", () => gateMouseClick(session, x, y));
       return false;
     }
     case "drag": {
@@ -2803,14 +2826,17 @@ export async function executeActAction(
       } else if (to.x !== undefined || to.y !== undefined) {
         throw new NavigatorError("drag to endpoint takes exactly one of ref or x+y");
       }
-      // --- The raw page.mouse sequence. Camoucat humanizes mouse.move
-      // driver-side; Locator.dragTo / dispatchEvent are deliberately NOT
-      // used (they would bypass the humanized input channel). ---
+      // --- The raw page.mouse sequence, dispatched through the shared input
+      // gate (HITP Phase 1) so held buttons are tracked for stuck-input
+      // release. Camoucat humanizes mouse.move driver-side; Locator.dragTo /
+      // dispatchEvent are deliberately NOT used (they would bypass the
+      // humanized input channel). The gate helpers dispatch byte-identically
+      // to the direct calls they replace. ---
       await run(
         "drag",
         async () => {
-          await page.mouse.move(fromPoint.x, fromPoint.y);
-          await page.mouse.down();
+          await gateMouseMove(session, fromPoint.x, fromPoint.y);
+          await gateMouseDown(session);
           try {
             let toPoint = toCoords;
             if (toPoint === null) {
@@ -2835,10 +2861,10 @@ export async function executeActAction(
                 "drag destination is outside the viewport; the drag source was already pressed and released — take a fresh snapshot before retrying",
               );
             }
-            await page.mouse.move(toPoint.x, toPoint.y, { steps });
+            await gateMouseMove(session, toPoint.x, toPoint.y, { steps });
           } finally {
             // Always release the button — best-effort, never masks the outcome.
-            await page.mouse.up().catch(() => {});
+            await gateMouseUp(session).catch(() => {});
           }
         },
         undefined,
