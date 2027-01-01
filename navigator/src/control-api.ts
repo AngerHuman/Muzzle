@@ -15,14 +15,18 @@ import {
   EmptyBodyDto,
   FillSecretDto,
   GcProfilesDto,
+  LiveFrameDto,
   NavigateDto,
   OpenSessionDto,
+  OperatorInputDto,
   ProfilePathDto,
   ReloadDto,
   RevokeStaleDto,
   SessionPathDto,
   SnapshotDto,
+  TakeoverStateDto,
 } from "./dto";
+import { InputGateError } from "./input-gate";
 import type { SessionService } from "./session-service";
 import { logLine, type NavigateResult, NavigatorError, UnknownSessionError } from "./sessions";
 import { NAVIGATOR_VERSION } from "./version";
@@ -49,6 +53,9 @@ type SessionRouteName =
   | "fillSecret"
   | "screenshot"
   | "screenshotArtifact"
+  | "liveFrame"
+  | "operatorInput"
+  | "takeoverState"
   | "closeSession"
   | "getUrl"
   | "downloads";
@@ -74,6 +81,9 @@ const ROUTE_METHODS: Record<RouteName, string> = {
   fillSecret: "POST",
   screenshot: "POST",
   screenshotArtifact: "POST",
+  liveFrame: "POST",
+  operatorInput: "POST",
+  takeoverState: "POST",
   closeSession: "POST",
   getUrl: "POST",
   downloads: "POST",
@@ -92,6 +102,9 @@ const SESSION_ACTION_ROUTES: Record<string, SessionRouteName> = {
   "fill-secret": "fillSecret",
   screenshot: "screenshot",
   "screenshot-artifact": "screenshotArtifact",
+  "live-frame": "liveFrame",
+  "operator-input": "operatorInput",
+  "takeover-state": "takeoverState",
   close: "closeSession",
   url: "getUrl",
   downloads: "downloads",
@@ -203,6 +216,13 @@ async function withBody<T>(
 function navigatorErrorResponse(err: unknown): Response {
   if (err instanceof UnknownSessionError) {
     return jsonError(404, "unknown_session");
+  }
+  if (err instanceof InputGateError) {
+    // HITP Phase 1 PR 2: the shared input gate's browser-chrome shortcut
+    // refusal (operator-input) answers 422 with the structured
+    // shortcut_blocked wire code. The gate's message is fixed sanitized
+    // text; the Hub maps the code, never the text.
+    return jsonError(422, "shortcut_blocked");
   }
   if (err instanceof NavigatorError) {
     // NavigatorError messages are sanitized by construction in sessions.ts.
@@ -407,6 +427,57 @@ async function handle(
           // the direct :9444 media path. No base64 here.
           const result = await service.screenshotArtifact(route.sessionId);
           return json(200, { ok: true, artifact: result.artifact });
+        });
+      case "liveFrame":
+        // HITP Phase 1 PR 2: one operator live-view frame. {} is a valid
+        // body (every LiveFrameDto field is optional). Three answer shapes:
+        // a new frame (raw JPEG + X-Frame-* metadata headers), "unchanged"
+        // (the requester's lastSha256 matched — metadata only, zero pixel
+        // bytes) and "suppressed" (the disclosure protection refused the
+        // capture — the reason only, never an error, never pixels). Only
+        // metadata is logged (the per-request http line); pixel bytes never
+        // appear in any log.
+        return await withBody(req, LiveFrameDto, async (input) => {
+          const result = await service.captureLiveFrame(route.sessionId, input);
+          if (result.kind === "frame") {
+            return new Response(result.jpeg, {
+              status: 200,
+              headers: {
+                "content-type": "image/jpeg",
+                "content-length": String(result.jpeg.length),
+                "cache-control": "no-store",
+                "x-frame-sha256": result.sha256,
+                "x-frame-width": String(result.width),
+                "x-frame-height": String(result.height),
+              },
+            });
+          }
+          if (result.kind === "unchanged") {
+            return json(200, {
+              kind: "unchanged",
+              sha256: result.sha256,
+              width: result.width,
+              height: result.height,
+            });
+          }
+          return json(200, { kind: "suppressed", reason: result.reason });
+        });
+      case "operatorInput":
+        // HITP Phase 1 PR 2: one raw low-level operator input through the
+        // shared input gate. A refused browser-chrome combo throws
+        // InputGateError, mapped to 422 shortcut_blocked in
+        // navigatorErrorResponse; body violations answer 422 bad_request;
+        // unknown/closed sessions answer 404 unknown_session.
+        return await withBody(req, OperatorInputDto, async (input) => {
+          await service.operatorInput(route.sessionId, input);
+          return json(200, { ok: true });
+        });
+      case "takeoverState":
+        // HITP Phase 1 PR 2: active:true suppresses recording fail-closed
+        // (irreversible); active:false releases every held key/button.
+        return await withBody(req, TakeoverStateDto, async (input) => {
+          await service.setTakeoverState(route.sessionId, input);
+          return json(200, { ok: true, active: input.active });
         });
       case "getUrl":
         return await withBody(req, EmptyBodyDto, async () => {

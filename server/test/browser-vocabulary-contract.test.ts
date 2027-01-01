@@ -114,6 +114,20 @@ describe("browser error-code vocabulary (SSOT-08)", () => {
     }
   });
 
+  test("shortcut_blocked (HITP PR 2 operator-input refusal) is classified with its own catalog text", () => {
+    // The navigator's operator-input endpoint answers 422 shortcut_blocked
+    // when the shared input gate refuses a browser-chrome combo; the Hub
+    // mapping keeps that structured meaning (never flattens to
+    // navigator_error) and answers the single owned catalog text.
+    expect(NAVIGATOR_ERROR_CODES).toContain("shortcut_blocked");
+    expect(NAVIGATOR_ERROR_CODE_MAP.shortcut_blocked).toBe("shortcut_blocked");
+    expect(Object.keys(BROWSER_ERROR_MESSAGES)).toContain("shortcut_blocked");
+    const mapped = asBrowserServiceError(new NavigatorError("raw", 422, "shortcut_blocked"));
+    expect(mapped.code).toBe("shortcut_blocked");
+    expect(mapped.message).toBe(BROWSER_ERROR_MESSAGES.shortcut_blocked);
+    expect(mapped.message).not.toContain("raw");
+  });
+
   test("unmapped navigator codes and foreign errors fail closed to navigator_error", () => {
     expect(asBrowserServiceError(new NavigatorError("raw", 500, "some_unknown_code")).code).toBe(
       "navigator_error",

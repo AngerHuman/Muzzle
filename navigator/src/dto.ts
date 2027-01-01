@@ -221,6 +221,26 @@ export class SnapshotDto extends BrowserSnapshotFieldsDto {}
  */
 export class ActDto extends BrowserActInputDto {}
 
+/**
+ * HITP Phase 1 PR 2 bodies — the SHARED @muzzle/protocol/browser-dto
+ * contracts, re-exported unchanged (no local fields: the session id comes
+ * from the URL path) so the navigator cannot drift from the Hub relay and
+ * the web console:
+ * - LiveFrameDto: POST /sessions/:id/live-frame — optional quality
+ *   (20..85; the service applies LIVE_FRAME_DEFAULT_QUALITY when absent)
+ *   and optional lastSha256 (the dedup baseline; {} is valid — every field
+ *   is optional).
+ * - OperatorInputDto: POST /sessions/:id/operator-input — one strict
+ *   action-discriminated low-level input with the cross-field companion
+ *   rule.
+ * - TakeoverStateDto: POST /sessions/:id/takeover-state — { active: boolean }.
+ */
+export {
+  LiveFrameDto,
+  OperatorInputDto,
+  TakeoverStateDto,
+} from "@muzzle/protocol/browser-dto";
+
 export class FillSecretDto extends Validator {
   @MaxLength(1024)
   @IsString()

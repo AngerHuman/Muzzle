@@ -3917,6 +3917,26 @@ export interface ScreenshotResult {
 }
 
 /**
+ * HITP Phase 1 PR 2: the live-frame capture answer (POST
+ * /sessions/:id/live-frame). Three shapes, discriminated by `kind`:
+ * - "frame": a NEW JPEG capture — the raw bytes plus their sha256 and the
+ *   CSS-pixel dimensions (parsed from the capture itself; scale:"css"
+ *   makes one JPEG pixel equal one CSS pixel at any DPR).
+ * - "unchanged": the capture's sha256 matched the requester's lastSha256 —
+ *   metadata only, ZERO pixel bytes leave the process.
+ * - "suppressed": the disclosure protection refused the capture
+ *   (screenshot_blocked_sensitive / screenshot_unmaskable) — the error is
+ *   NOT propagated to the caller and NO pixels are returned, only the
+ *   reason.
+ * Pixel bytes never appear in logs; only this metadata crosses the
+ * control API.
+ */
+export type LiveFrameResult =
+  | { kind: "frame"; jpeg: Buffer; sha256: string; width: number; height: number }
+  | { kind: "unchanged"; sha256: string; width: number; height: number }
+  | { kind: "suppressed"; reason: "sensitive" | "unmaskable" };
+
+/**
  * The artifact-mode screenshot answer: a descriptor with metadata ONLY
  * (never bytes/base64). The Hub passes it through in the op result for
  * clients that advertised `browser_direct_media_v1`; the exclave then

@@ -168,8 +168,25 @@ export interface HarnessState {
   /**
    * 0.9.19 drag tests: every page.mouse.move/down/up call, in order
    * (move entries carry x/y and the steps option when passed).
+   * HITP Phase 1 PR 2: extended with the operator-input dispatches —
+   * click/dblclick entries carry x/y (and the button when passed), wheel
+   * entries carry deltaX/deltaY, down/up entries carry the button when
+   * passed. Existing move/down/up entry shapes are unchanged.
    */
-  mouseEvents: Array<{ type: string; x?: number; y?: number; steps?: number }>;
+  mouseEvents: Array<{
+    type: string;
+    x?: number;
+    y?: number;
+    steps?: number;
+    button?: string;
+    deltaX?: number;
+    deltaY?: number;
+  }>;
+  /**
+   * HITP Phase 1 PR 2: every page.keyboard.down/up/press/insertText call,
+   * in order (insertText entries carry the text).
+   */
+  keyboardEvents: Array<{ type: string; key?: string; text?: string }>;
   /** 0.9.19 reload tests: the options object of every page.reload call. */
   reloadOptions: Array<Record<string, unknown> | undefined>;
   pages: PageRuntime[];
@@ -298,6 +315,7 @@ export function makeHarness(spec: TicketPageSpec): Harness {
     screenshotOptions: [],
     gotoOptions: [],
     mouseEvents: [],
+    keyboardEvents: [],
     reloadOptions: [],
     pages: [],
   };
@@ -636,8 +654,14 @@ export function makeHarness(spec: TicketPageSpec): Harness {
       viewportSize: () => ({ width: 1280, height: 720 }),
       setViewportSize: async () => {},
       mouse: {
-        click: async () => {
+        click: async (x?: number, y?: number, options?: { button?: string }) => {
           state.actions.push("click_at");
+          state.mouseEvents.push({
+            type: "click",
+            ...(x !== undefined ? { x } : {}),
+            ...(y !== undefined ? { y } : {}),
+            ...(options?.button !== undefined ? { button: options.button } : {}),
+          });
           pageSpec.onAction?.("click_at", pageRt);
         },
         // 0.9.19 drag tests: the raw mouse sequence, recorded in order.
@@ -652,15 +676,52 @@ export function makeHarness(spec: TicketPageSpec): Harness {
           if (pageSpec.hangMouse === true) return await new Promise<void>(() => {});
           if (pageSpec.mouseError !== undefined) throw pageSpec.mouseError;
         },
-        down: async () => {
-          state.mouseEvents.push({ type: "down" });
+        down: async (options?: { button?: string }) => {
+          state.mouseEvents.push({
+            type: "down",
+            ...(options?.button !== undefined ? { button: options.button } : {}),
+          });
           pageSpec.onAction?.("mouse_down", pageRt);
           if (pageSpec.hangMouse === true) return await new Promise<void>(() => {});
         },
-        up: async () => {
-          state.mouseEvents.push({ type: "up" });
+        up: async (options?: { button?: string }) => {
+          state.mouseEvents.push({
+            type: "up",
+            ...(options?.button !== undefined ? { button: options.button } : {}),
+          });
           pageSpec.onAction?.("mouse_up", pageRt);
           if (pageSpec.hangMouse === true) return await new Promise<void>(() => {});
+        },
+        // HITP Phase 1 PR 2: the operator-input dispatches.
+        dblclick: async (x: number, y: number, options?: { button?: string }) => {
+          state.mouseEvents.push({
+            type: "dblclick",
+            x,
+            y,
+            ...(options?.button !== undefined ? { button: options.button } : {}),
+          });
+          pageSpec.onAction?.("dblclick", pageRt);
+          if (pageSpec.hangMouse === true) return await new Promise<void>(() => {});
+        },
+        wheel: async (deltaX: number, deltaY: number) => {
+          state.mouseEvents.push({ type: "wheel", deltaX, deltaY });
+          pageSpec.onAction?.("wheel", pageRt);
+          if (pageSpec.hangMouse === true) return await new Promise<void>(() => {});
+        },
+      },
+      // HITP Phase 1 PR 2: the operator-input keyboard dispatches.
+      keyboard: {
+        down: async (key: string) => {
+          state.keyboardEvents.push({ type: "down", key });
+        },
+        up: async (key: string) => {
+          state.keyboardEvents.push({ type: "up", key });
+        },
+        press: async (key: string) => {
+          state.keyboardEvents.push({ type: "press", key });
+        },
+        insertText: async (text: string) => {
+          state.keyboardEvents.push({ type: "insertText", text });
         },
       },
       on: (event: string, cb: (arg: unknown) => void) => {

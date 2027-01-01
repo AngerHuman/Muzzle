@@ -25,6 +25,7 @@ import { join } from "node:path";
 import {
   type BrowserProfileStatus,
   type BrowserSnapshotMode,
+  LIVE_FRAME_DEFAULT_QUALITY,
   type NavigatorErrorCode,
 } from "@muzzle/protocol/browser-dto";
 import {
@@ -59,7 +60,12 @@ import {
   KIND_PRIORITY,
 } from "./challenge";
 import { type ConnectProxyHandle, serveConnectProxy } from "./connect-proxy";
-import { type ActAction } from "./dto";
+import {
+  type ActAction,
+  type LiveFrameDto,
+  type OperatorInputDto,
+  type TakeoverStateDto,
+} from "./dto";
 import {
   type EditableContentRequest,
   type EditableContentResult,
@@ -68,7 +74,7 @@ import {
   snapshotPrepOp,
 } from "./editable-content";
 import { type EgressIngress, OPEN_TIMEOUT_MS } from "./egress-ingress";
-import { createInputGateState } from "./input-gate";
+import { createInputGateState, dispatchOperatorInput, releaseHeldInput } from "./input-gate";
 import { installNativeIntrinsics } from "./native-intrinsics";
 import { type PreparedProfile, type ProfileStore, ProfileStoreError } from "./profile-store";
 import { installClosedShadowRegistry, textContainsInjectedPassword } from "./reveal-scan";
@@ -136,6 +142,7 @@ import {
   isPopupCapableAction,
   isVerifiablyBlankPage,
   LAUNCH_TIMEOUT_MS,
+  type LiveFrameResult,
   LOCAL_DEV_MAX_RESULT_BYTES,
   logLine,
   MAX_CLOSED_RECORDINGS,
@@ -195,6 +202,70 @@ import {
 } from "./sessions";
 import { type CompactBudgetReport, compactSnapshot } from "./snapshot-compact";
 import { diffSnapshotLines } from "./snapshot-diff";
+
+/**
+ * HITP Phase 1 PR 2: the live-frame capture bound (5 s). A live preview
+ * frame is disposable — a wedged capture answers screenshot_timeout WITHOUT
+ * tainting the session (taintOnTimeout: false), unlike the standalone
+ * screenshot paths.
+ */
+const LIVE_FRAME_TIMEOUT_MS = 5_000;
+
+/**
+ * Parse the CSS-pixel dimensions of a JPEG capture from its SOF segment.
+ * withScreenshotProtection captures with scale:"css", so one JPEG pixel is
+ * one CSS pixel at any devicePixelRatio — the dimensions parsed here are
+ * exactly the coordinate space operator-input dispatches in, and they are
+ * derived from the protected capture itself (never from a separate viewport
+ * read that could disagree with the pixels actually returned). JPEG stores
+ * dimensions as uint16, so the results are always integers 1..65535 — the
+ * binary live-frame header range (PR 4).
+ *
+ * Handwritten parsing (AGENTS.md documented exception): JPEG segment
+ * framing is a byte-exact external binary format, not DTO-shaped structured
+ * input. Returns null on any malformed framing — the caller fails closed.
+ */
+function jpegDimensions(buf: Buffer): { width: number; height: number } | null {
+  // SOI.
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let offset = 2;
+  while (offset + 1 < buf.length) {
+    if (buf[offset] !== 0xff) return null;
+    // Marker code, skipping 0xFF fill bytes.
+    let markerIndex = offset + 1;
+    while (buf[markerIndex] === 0xff && markerIndex + 1 < buf.length) markerIndex += 1;
+    const marker = buf[markerIndex] as number;
+    offset = markerIndex + 1;
+    // Standalone markers carry no length segment.
+    if (
+      marker === 0x01 ||
+      marker === 0xd8 ||
+      marker === 0xd9 ||
+      (marker >= 0xd0 && marker <= 0xd7)
+    ) {
+      continue;
+    }
+    if (offset + 2 > buf.length) return null;
+    const length = buf.readUInt16BE(offset);
+    if (length < 2 || offset + length > buf.length) return null;
+    // SOF0/1/2/3/5/6/7/9/10/11/13/14/15 (everything 0xC0-0xCF except DHT
+    // 0xC4, JPG 0xC8 and DAC 0xCC) carries: precision(1), height(2), width(2).
+    const isSof =
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf);
+    if (isSof) {
+      if (length < 7) return null;
+      const height = buf.readUInt16BE(offset + 3);
+      const width = buf.readUInt16BE(offset + 5);
+      if (width < 1 || height < 1) return null;
+      return { width, height };
+    }
+    offset += length;
+  }
+  return null;
+}
 
 export interface SessionServiceDeps {
   /** The egress ingress (:9444) — null fails openSession closed. */
@@ -277,6 +348,12 @@ export class SessionService {
   readonly fillSecret: (sessionId: string, input: FillSecretInput) => Promise<FillSecretResult>;
   readonly screenshot: (sessionId: string) => Promise<ScreenshotResult>;
   readonly screenshotArtifact: (sessionId: string) => Promise<ScreenshotArtifactResult>;
+  /** HITP Phase 1 PR 2: operator live-view frame capture (dedup + suppression). */
+  readonly captureLiveFrame: (sessionId: string, input: LiveFrameDto) => Promise<LiveFrameResult>;
+  /** HITP Phase 1 PR 2: raw operator input through the shared input gate. */
+  readonly operatorInput: (sessionId: string, input: OperatorInputDto) => Promise<void>;
+  /** HITP Phase 1 PR 2: takeover state (recording suppression / stuck-input release). */
+  readonly setTakeoverState: (sessionId: string, input: TakeoverStateDto) => Promise<void>;
   readonly closeSession: (
     sessionId: string,
     opts?: { immediateRevoke?: boolean; saveProfile?: boolean },
@@ -4150,6 +4227,114 @@ export class SessionService {
       });
     }
 
+    /**
+     * HITP Phase 1 PR 2: capture one operator live-view frame under the FULL
+     * disclosure protection (withScreenshotProtection — pre/post reveal
+     * scans, the cross-frame password mask, scale:"css"; never a raw
+     * page.screenshot). The capture is bounded to 5 s and a wedged capture
+     * does NOT taint the session (a live preview frame is disposable).
+     *
+     * Answers three shapes (LiveFrameResult): a new frame (raw JPEG + sha256
+     * + CSS-pixel dimensions parsed from the capture), "unchanged" when the
+     * requester's lastSha256 matches the new capture (metadata only, zero
+     * pixel bytes), or "suppressed" when the disclosure protection refused
+     * the capture (screenshot_blocked_sensitive / screenshot_unmaskable) —
+     * the refusal is NOT propagated as an error and NO pixels leave the
+     * process, only the reason. Every other error (timeout, unknown/closed
+     * session) behaves like the existing screenshot errors. No input,
+     * coordinate or pixel bytes are ever logged.
+     */
+    async function captureLiveFrame(
+      sessionId: string,
+      input: LiveFrameDto,
+    ): Promise<LiveFrameResult> {
+      const session = getSession(sessionId);
+      return withSessionLock(session, async () => {
+        const quality = input.quality ?? LIVE_FRAME_DEFAULT_QUALITY;
+        try {
+          return await withScreenshotProtection(
+            session,
+            sessionId,
+            async (capture) => {
+              const jpeg = await capture(quality);
+              const dims = jpegDimensions(jpeg);
+              if (dims === null) {
+                // Fail closed: a capture that is not a decodable JPEG never
+                // reaches the operator — no pixels, no dimensions.
+                throw new NavigatorError("live frame capture is not a decodable JPEG");
+              }
+              const sha256 = createHash("sha256").update(jpeg).digest("hex");
+              if (input.lastSha256 !== undefined && input.lastSha256 === sha256) {
+                // Dedup: the requester already holds these exact pixels —
+                // answer metadata only, zero pixel bytes.
+                return {
+                  kind: "unchanged",
+                  sha256,
+                  width: dims.width,
+                  height: dims.height,
+                };
+              }
+              return { kind: "frame", jpeg, sha256, width: dims.width, height: dims.height };
+            },
+            { timeoutMs: LIVE_FRAME_TIMEOUT_MS, taintOnTimeout: false },
+          );
+        } catch (err) {
+          // The disclosure protection's refusal answers a suppressed
+          // metadata shape instead of an error (the operator console shows
+          // a redaction overlay); every other error propagates unchanged.
+          if (err instanceof NavigatorError) {
+            if (err.code === "screenshot_blocked_sensitive") {
+              return { kind: "suppressed", reason: "sensitive" };
+            }
+            if (err.code === "screenshot_unmaskable") {
+              return { kind: "suppressed", reason: "unmaskable" };
+            }
+          }
+          throw err;
+        }
+      });
+    }
+
+    /**
+     * HITP Phase 1 PR 2: dispatch ONE validated operator input through the
+     * shared low-level input gate (input-gate.ts) — raw page.mouse.* /
+     * page.keyboard.*, no humanization, no logging of keys/coords/text. A
+     * refused browser-chrome combo throws InputGateError, which the control
+     * API maps to 422 shortcut_blocked. Unknown/closed sessions follow the
+     * existing patterns (UnknownSessionError -> 404).
+     */
+    async function operatorInput(sessionId: string, input: OperatorInputDto): Promise<void> {
+      const session = getSession(sessionId);
+      return withSessionLock(session, async () => {
+        if (session.closed) throw new UnknownSessionError();
+        await dispatchOperatorInput(session, input);
+      });
+    }
+
+    /**
+     * HITP Phase 1 PR 2: apply the operator takeover state.
+     * - active:true sets recordingSuppressed IRREVERSIBLY (even when
+     *   recordVideo is off — fail-closed): Playwright cannot pause or mask a
+     *   live recording retroactively, so captureRecording discards the video
+     *   at close and teardown wipes videoDir on every path.
+     * - active:false releases every held key/button best-effort
+     *   (releaseHeldInput — the stuck-input release on takeover end).
+     * Unknown/closed sessions follow the existing patterns. Metadata-only
+     * logging; no input payload is ever logged.
+     */
+    async function setTakeoverState(sessionId: string, input: TakeoverStateDto): Promise<void> {
+      const session = getSession(sessionId);
+      return withSessionLock(session, async () => {
+        if (session.closed) throw new UnknownSessionError();
+        if (input.active) {
+          session.recordingSuppressed = true;
+          logLine({ event: "session.takeover_recording_suppressed", sessionId });
+          return;
+        }
+        await releaseHeldInput(session);
+      });
+    }
+
     async function closeSession(
       sessionId: string,
       opts: { immediateRevoke?: boolean; saveProfile?: boolean } = {},
@@ -4296,6 +4481,9 @@ export class SessionService {
     this.fillSecret = fillSecret;
     this.screenshot = screenshot;
     this.screenshotArtifact = screenshotArtifact;
+    this.captureLiveFrame = captureLiveFrame;
+    this.operatorInput = operatorInput;
+    this.setTakeoverState = setTakeoverState;
     this.closeSession = closeSession;
     this.killAll = killAll;
     this.revokeStaleHubSessions = revokeStaleHubSessions;

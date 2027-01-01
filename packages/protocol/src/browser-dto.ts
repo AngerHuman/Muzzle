@@ -215,6 +215,10 @@ export const NAVIGATOR_ERROR_CODES = [
   "act_fill_not_fillable",
   "act_native_control",
   "act_native_shortcut",
+  // HITP Phase 1 PR 2: the operator-input gate's shortcut refusal (the
+  // control API answers 422 with this code when the shared input gate
+  // refuses a browser-chrome combo).
+  "shortcut_blocked",
   "act_target_unresolvable",
   "act_timeout",
   "click_at_out_of_viewport",
