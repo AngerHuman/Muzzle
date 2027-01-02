@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.11.2](https://github.com/AngerHuman/Muzzle/compare/v0.11.1...v0.11.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* **navigator:** exclude bundled UBO and pin fingerprints to host OS ([aba28a8](https://github.com/AngerHuman/Muzzle/commit/aba28a840da975af35aaa1f1268686bced1fbc6e))
+* **navigator:** exclude UBO and pin fingerprints to host OS ([51e6883](https://github.com/AngerHuman/Muzzle/commit/51e6883426d93a346e7ff6ad113844414e96437a))
+
 ## [0.11.1](https://github.com/AngerHuman/Muzzle/compare/v0.11.0...v0.11.1) (2027-01-01)
 
 
