@@ -285,6 +285,22 @@ login.php cleared the challenge and the real login form appeared).
 detected by sophisticated WAFs (a fingerprinting signal) — a deliberate,
 required trade-off for the interactive Turnstile checkbox click; the
 warning is suppressed by the already-set `i_know_what_im_doing: true`.
+Every launch (ephemeral and persistent-profile alike) also passes
+`exclude_addons: ["UBO"]` (EXCLUDED_DEFAULT_ADDONS in
+`navigator/src/sessions.ts`): Camoucat bundles uBlock Origin as a default
+addon unless excluded, and the bundled UBO broke the Cloudflare Turnstile
+login challenge on rutracker.org — the 403 challenge page looped and the
+login form never appeared. Verified by a controlled A/B on that host
+(Camoucat 0.5.12, identical fingerprint/viewport): 2/2 baseline runs stuck
+at 403 vs 2/2 runs 403 -> 200 with the login form rendered within ~6 s.
+Launches also pin `os` to the host OS (detectHostOs in
+`navigator/src/profile-store.ts`): a follow-up A/B on minik showed the
+OS/platform identity is the Turnstile discriminator (5/5 Windows
+fingerprints failed on the Linux host, 4/4 Linux fingerprints passed), so
+the default fingerprint generator draws host-OS identities and
+`ProfileStore.prepare()` migrates saved profiles whose stored fingerprint
+declares a foreign OS to a fresh host-OS draw (data/cookies preserved, the
+next commit persists the new fingerprint).
 The launcher (camoucore `virtdisplay.js`)
 starts one **Xvfb per session inside the supervisor process** (uid 1000 — it
 does NOT go through the uid-split wrapper), resolved via `which Xvfb` on the

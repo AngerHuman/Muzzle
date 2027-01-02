@@ -507,6 +507,15 @@ export interface CamoucatLaunchOptions {
   headless?: boolean | "virtual" | "virtual-gpu";
   proxy?: { server: string; username?: string; password?: string };
   geoip?: string | boolean;
+  /**
+   * Mirrors camoucore's LaunchOptions.os: the OS identity a GENERATED
+   * fingerprint may claim (camoucore ignores it when a custom fingerprint
+   * is supplied). Muzzle pins it to the host OS (detectHostOs in
+   * ./profile-store) — see the launch comment in session-service.ts for
+   * the Turnstile A/B evidence; persistent profiles carry their own
+   * fingerprint, migrated host-consistent by ProfileStore.prepare().
+   */
+  os?: string | string[];
   block_webrtc?: boolean;
   i_know_what_im_doing?: boolean;
   /**
@@ -519,6 +528,13 @@ export interface CamoucatLaunchOptions {
    * accepted deliberately, see the launch comment below.
    */
   disable_coop?: boolean;
+  /**
+   * Mirrors camoucore's LaunchOptions.exclude_addons (DefaultAddon[]):
+   * default addons bundled with Camoucat that must NOT be installed.
+   * Muzzle passes EXCLUDED_DEFAULT_ADDONS (["UBO"]) on every launch —
+   * see that constant for why the bundled uBlock Origin is excluded.
+   */
+  exclude_addons?: readonly string[];
   /**
    * Mirrors camoucore's HumanizeSetting (boolean | Record<string, unknown> |
    * null): `true` runs myuri human-like mouse paths/clicks/typing/scroll on
@@ -647,6 +663,21 @@ export const HUMANIZE_SETTINGS: Record<string, unknown> = {
     typing: { wpm: 180, mistakeMultiplier: 0, pauses: { rate: 0.2, length: 0.3 } },
   },
 };
+
+/**
+ * Default Camoucat addons excluded on EVERY launch (ephemeral and
+ * persistent-profile alike — both go through the same launch call).
+ * Camoucat bundles uBlock Origin as a default addon unless excluded, and
+ * the bundled UBO breaks the Cloudflare Turnstile login challenge:
+ * rutracker.org/forum/login.php looped on the 403 challenge page in
+ * production and the login form never appeared. Verified by a controlled
+ * A/B on that host (Camoucat 0.5.12, identical fingerprint/viewport):
+ * the baseline launch options stayed at 403 in 2/2 runs, while the same
+ * options plus exclude_addons: ["UBO"] transitioned 403 -> 200 and
+ * rendered the login form within ~6 s in 2/2 runs. Kept as an explicit,
+ * named part of the launch contract so it cannot drift silently.
+ */
+export const EXCLUDED_DEFAULT_ADDONS: readonly string[] = ["UBO"];
 
 /** Unknown sessionId — the control API maps this to 404. Message is safe to return. */
 export class UnknownSessionError extends Error {

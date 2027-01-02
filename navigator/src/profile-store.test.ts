@@ -13,6 +13,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createTempDir, removeTempDir } from "../test/temp";
 import {
+  detectHostOs,
+  FPGEN_OS_LABELS,
+  fingerprintDeclaredOs,
+  type HostOs,
   PROFILE_SCHEMA_VERSION,
   ProfileStore,
   ProfileStoreError,
@@ -272,6 +276,213 @@ describe("ProfileStore commit/prepare round-trip", () => {
       "profile_io",
     );
     expect(err.message).toBe("staging dir missing");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Host-consistent fingerprint OS (the Turnstile A/B: cross-OS identities
+// fail the login challenge on the production Linux host, so generation is
+// pinned to the host OS and legacy foreign-OS profiles are migrated).
+// ---------------------------------------------------------------------------
+
+describe("host OS helpers", () => {
+  test("detectHostOs maps process.platform values to Camoucat OS names", () => {
+    expect(detectHostOs("win32")).toBe("windows");
+    expect(detectHostOs("darwin")).toBe("macos");
+    expect(detectHostOs("linux")).toBe("linux");
+    // Anything else (freebsd, openbsd, ...) is a Linux-class host for fpgen.
+    expect(detectHostOs("freebsd")).toBe("linux");
+    // The default is the real process platform.
+    expect(detectHostOs()).toBe(detectHostOs(process.platform));
+  });
+
+  test("fingerprintDeclaredOs reads the top-level fpgen os field case-insensitively", () => {
+    expect(fingerprintDeclaredOs({ os: "Windows" })).toBe("windows");
+    expect(fingerprintDeclaredOs({ os: "windows" })).toBe("windows");
+    expect(fingerprintDeclaredOs({ os: "LINUX" })).toBe("linux");
+    expect(fingerprintDeclaredOs({ os: "macOS" })).toBe("macos");
+    // No recognizable OS: opaque fakes, non-string values, unknown strings.
+    expect(fingerprintDeclaredOs({ seed: "s" })).toBeNull();
+    expect(fingerprintDeclaredOs({ os: 42 })).toBeNull();
+    expect(fingerprintDeclaredOs({ os: "amiga" })).toBeNull();
+    expect(fingerprintDeclaredOs({})).toBeNull();
+  });
+});
+
+describe("ProfileStore host-consistent fingerprint migration", () => {
+  // Derived at runtime so the tests are hermetic on any host platform.
+  const host: HostOs = detectHostOs();
+  const hostLabel = FPGEN_OS_LABELS[host];
+  const foreign: HostOs = host === "windows" ? "linux" : "windows";
+  const foreignLabel = FPGEN_OS_LABELS[foreign];
+
+  /** A fake fpgen draw declaring the given fpgen OS label. */
+  function fakeDraw(label: string): Record<string, unknown> {
+    return {
+      navigator: { userAgent: `Mozilla/5.0 (${label}; Fake/1.0)` },
+      screen: { width: 1920, height: 1080 },
+      os: label,
+    };
+  }
+
+  test("a saved fingerprint declaring a foreign OS is migrated to a fresh host-OS draw; data preserved; the next commit persists it", async () => {
+    const rootDir = makeRootDir();
+    const logs: Record<string, unknown>[] = [];
+    const freshHostDraw = fakeDraw(hostLabel);
+    const store = new ProfileStore({
+      rootDir,
+      browserVersion: "b1",
+      log: (fields) => logs.push(fields),
+      generateFingerprint: () => freshHostDraw,
+    });
+    // A legacy profile: created when the generator drew cross-OS, so its
+    // meta.json declares the FOREIGN OS, with real user data (cookies).
+    const legacyFingerprint = fakeDraw(foreignLabel);
+    await commitProfile(
+      store,
+      rootDir,
+      "prof-1",
+      "sess-1",
+      { "cookies.sqlite": "cookie-bytes" },
+      "b1",
+      legacyFingerprint,
+    );
+
+    const restored = store.prepare("prof-1", "sess-2");
+    expect(restored.status).toBe("restored");
+    // The profile DATA (cookies) is preserved in the staging dir...
+    expect(fs.readFileSync(path.join(restored.stagingDir, "cookies.sqlite"), "utf8")).toBe(
+      "cookie-bytes",
+    );
+    // ...but the fingerprint is the fresh host-OS draw, not the saved one.
+    expect(restored.fingerprint).toEqual(freshHostDraw);
+    expect(restored.fingerprint).not.toEqual(legacyFingerprint);
+
+    // Metadata-only migration log (ids + OS names, never file contents).
+    const migrated = logs.find((f) => f.event === "profile.fingerprint_migrated");
+    expect(migrated).toBeDefined();
+    expect(migrated).toMatchObject({
+      profileId: "prof-1",
+      sessionId: "sess-2",
+      fromOs: foreign,
+      toOs: host,
+    });
+    expect(JSON.stringify(migrated)).not.toContain("cookie-bytes");
+
+    // The next commit persists the migrated fingerprint in meta.json...
+    await store.commit("prof-1", "sess-2", {
+      browserVersion: "b1",
+      fingerprint: restored.fingerprint,
+    });
+    expect(readMeta(rootDir, "prof-1").fingerprint).toEqual(freshHostDraw);
+    // ...and the following restore no longer migrates (the stored fingerprint
+    // now declares the host OS).
+    const logsBefore = logs.length;
+    const again = store.prepare("prof-1", "sess-3");
+    expect(again.status).toBe("restored");
+    expect(again.fingerprint).toEqual(freshHostDraw);
+    expect(logs.slice(logsBefore).some((f) => f.event === "profile.fingerprint_migrated")).toBe(
+      false,
+    );
+  });
+
+  test("no migration when the saved fingerprint already matches the host OS (case-insensitive)", async () => {
+    const rootDir = makeRootDir();
+    const logs: Record<string, unknown>[] = [];
+    // The generator would draw a FOREIGN-OS fingerprint — migration must not
+    // fire anyway, because the SAVED fingerprint already matches the host.
+    const store = new ProfileStore({
+      rootDir,
+      browserVersion: "b1",
+      log: (fields) => logs.push(fields),
+      generateFingerprint: () => fakeDraw(foreignLabel),
+    });
+    // Uppercased host label: matches only via the case-insensitive comparison.
+    const matching = fakeDraw(hostLabel.toUpperCase());
+    await commitProfile(
+      store,
+      rootDir,
+      "prof-1",
+      "sess-1",
+      { "prefs.js": "// fake" },
+      "b1",
+      matching,
+    );
+
+    const restored = store.prepare("prof-1", "sess-2");
+    expect(restored.status).toBe("restored");
+    expect(restored.fingerprint).toEqual(matching);
+    expect(logs.some((f) => f.event === "profile.fingerprint_migrated")).toBe(false);
+  });
+
+  test("no migration for an opaque fake fingerprint without an os field (continuity)", async () => {
+    const rootDir = makeRootDir();
+    const logs: Record<string, unknown>[] = [];
+    const store = new ProfileStore({
+      rootDir,
+      browserVersion: "b1",
+      log: (fields) => logs.push(fields),
+      generateFingerprint: () => fakeDraw(foreignLabel),
+    });
+    const opaque = { seed: "s" };
+    await commitProfile(
+      store,
+      rootDir,
+      "prof-1",
+      "sess-1",
+      { "prefs.js": "// fake" },
+      "b1",
+      opaque,
+    );
+
+    const restored = store.prepare("prof-1", "sess-2");
+    expect(restored.status).toBe("restored");
+    // The opaque fake rides through unchanged even though the generator
+    // would draw a different (foreign-OS) fingerprint.
+    expect(restored.fingerprint).toEqual(opaque);
+    expect(logs.some((f) => f.event === "profile.fingerprint_migrated")).toBe(false);
+  });
+
+  test("a migration generator failure falls back to the saved fingerprint and logs metadata only", async () => {
+    const rootDir = makeRootDir();
+    const logs: Record<string, unknown>[] = [];
+    let draws = 0;
+    const store = new ProfileStore({
+      rootDir,
+      browserVersion: "b1",
+      log: (fields) => logs.push(fields),
+      generateFingerprint: () => {
+        draws += 1;
+        if (draws > 1) throw new Error("fpgen model dir not mounted");
+        return fakeDraw(hostLabel);
+      },
+    });
+    const legacyFingerprint = fakeDraw(foreignLabel);
+    // commitProfile's initial prepare consumes the first (working) draw.
+    await commitProfile(
+      store,
+      rootDir,
+      "prof-1",
+      "sess-1",
+      { "cookies.sqlite": "cookie-bytes" },
+      "b1",
+      legacyFingerprint,
+    );
+
+    // The restore's migration draw is the second one — it throws.
+    const restored = store.prepare("prof-1", "sess-2");
+    expect(restored.status).toBe("restored");
+    // Fallback: the saved fingerprint rides through (pre-migration behavior),
+    // data preserved, and the failure is logged metadata-only.
+    expect(restored.fingerprint).toEqual(legacyFingerprint);
+    expect(fs.readFileSync(path.join(restored.stagingDir, "cookies.sqlite"), "utf8")).toBe(
+      "cookie-bytes",
+    );
+    const failed = logs.find((f) => f.event === "profile.fingerprint_migration_failed");
+    expect(failed).toBeDefined();
+    expect(failed).toMatchObject({ profileId: "prof-1", sessionId: "sess-2" });
+    expect(JSON.stringify(failed)).not.toContain("cookie-bytes");
+    expect(logs.some((f) => f.event === "profile.fingerprint_migrated")).toBe(false);
   });
 });
 
