@@ -16,7 +16,7 @@ import { join } from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright-core";
 import { ArtifactStore } from "./artifact-store";
 import { EgressIngress } from "./egress-ingress";
-import { ProfileStore } from "./profile-store";
+import { detectHostOs, ProfileStore } from "./profile-store";
 import { SessionService } from "./session-service";
 import {
   type CamoucatLaunchOptions,
@@ -312,6 +312,13 @@ describe("persistent profile open (Phase 1)", () => {
     // Ephemeral launch options are untouched.
     expect(options.headless).toBe("virtual");
     expect(options.humanize).toEqual(HUMANIZE_SETTINGS);
+    // The bundled-UBO exclusion rides the persistent launch too — both paths
+    // go through the same launch call (see EXCLUDED_DEFAULT_ADDONS).
+    expect(options.exclude_addons).toEqual(["UBO"]);
+    // The host-OS pin rides the persistent launch too (camoucore ignores os
+    // when the custom fingerprint is supplied — the fingerprint itself is
+    // created/migrated host-consistent by ProfileStore.prepare).
+    expect(options.os).toBe(detectHostOs());
     await closeSession("bs_profile-test-1", { saveProfile: false });
   });
 
@@ -605,6 +612,9 @@ describe("persistent profile restore (Phase 1)", () => {
     expect(options.user_data_dir).toBe(stagingDir("bs_profile-test-2"));
     // Fingerprint continuity: the restored launch reuses the persisted one.
     expect(options.fingerprint).toEqual(firstFingerprint);
+    // The bundled-UBO exclusion applies to restored-profile launches too.
+    expect(options.exclude_addons).toEqual(["UBO"]);
+    expect(options.os).toBe(detectHostOs());
     // The saved data was staged into the new session's dir.
     expect(fs.readFileSync(join(stagingDir("bs_profile-test-2"), "prefs.js"), "utf8")).toBe(
       "// session one",

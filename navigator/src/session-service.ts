@@ -76,7 +76,12 @@ import {
 import { type EgressIngress, OPEN_TIMEOUT_MS } from "./egress-ingress";
 import { createInputGateState, dispatchOperatorInput, releaseHeldInput } from "./input-gate";
 import { installNativeIntrinsics } from "./native-intrinsics";
-import { type PreparedProfile, type ProfileStore, ProfileStoreError } from "./profile-store";
+import {
+  detectHostOs,
+  type PreparedProfile,
+  type ProfileStore,
+  ProfileStoreError,
+} from "./profile-store";
 import { installClosedShadowRegistry, textContainsInjectedPassword } from "./reveal-scan";
 import {
   ACT_DIALOG_MESSAGE,
@@ -115,6 +120,7 @@ import {
   disarmDownloadWaiter,
   downloadStreamTimeoutMs,
   type EditableOpOptions,
+  EXCLUDED_DEFAULT_ADDONS,
   executeActAction,
   executeFillSecret,
   FILL_TIMEOUT_MS,
@@ -1432,8 +1438,32 @@ export class SessionService {
               password: proxyPassword,
             },
             geoip: false,
+            // Host-consistent identity OS: camoucore's default os draw on a
+            // Linux host includes Windows identities, and a controlled A/B
+            // (minik, Camoucat 0.5.12, bundled UBO excluded) showed 5/5
+            // Windows fingerprints failed the Cloudflare Turnstile login
+            // challenge (403, no login form) while 4/4 Linux fingerprints
+            // passed (403 -> 200, login form) — the OS/platform identity is
+            // the discriminator, not GPU or locale. Pinning os to the host
+            // OS keeps ephemeral sessions (no custom fingerprint) generating
+            // a host-consistent identity; camoucore ignores os when a custom
+            // fingerprint is supplied, and persistent profiles are created/
+            // migrated host-consistent by ProfileStore.prepare() instead.
+            os: detectHostOs(),
             block_webrtc: true,
             disable_coop: true,
+            // Camoucat bundles uBlock Origin as a default addon unless
+            // excluded, and the bundled UBO breaks the Cloudflare Turnstile
+            // login challenge (rutracker.org/forum/login.php looped on the
+            // 403 challenge page in production; the login form never
+            // appeared). Verified by a controlled A/B on that host
+            // (Camoucat 0.5.12, identical fingerprint/viewport): the
+            // baseline options stayed at 403 in 2/2 runs, the same options
+            // plus exclude_addons: ["UBO"] went 403 -> 200 and rendered the
+            // login form within ~6 s in 2/2 runs. This rides the single
+            // launch call below, so it applies to ephemeral and
+            // persistent-profile launches alike — keep it explicit.
+            exclude_addons: EXCLUDED_DEFAULT_ADDONS,
             i_know_what_im_doing: true,
             env: buildBrowserEnv(),
             // File downloads: the per-session downloadsPath dir (see

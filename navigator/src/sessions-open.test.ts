@@ -27,7 +27,7 @@ import { createTempDir, removeTempDir } from "../test/temp";
 import { ArtifactStore } from "./artifact-store";
 import type { SnapshotPrepRequest, SnapshotPrepResult } from "./editable-content";
 import type { EgressIngress } from "./egress-ingress";
-import { ProfileStore } from "./profile-store";
+import { detectHostOs, ProfileStore } from "./profile-store";
 import { SessionService } from "./session-service";
 import {
   type CamoucatLaunchOptions,
@@ -1248,6 +1248,19 @@ describe("browser launch options", () => {
       expect(options.geoip).toBe(false);
       expect(options.block_webrtc).toBe(true);
       expect(options.i_know_what_im_doing).toBe(true);
+      // exclude_addons: ["UBO"] — the bundled uBlock Origin default addon is
+      // excluded on every launch: it broke the Cloudflare Turnstile login
+      // challenge (rutracker.org/forum/login.php looped on the 403 page in
+      // production). Verified by a controlled A/B on that host (Camoucat
+      // 0.5.12, identical fingerprint/viewport): 2/2 baseline runs stuck at
+      // 403 vs 2/2 runs 403 -> 200 with the login form rendered within ~6 s.
+      expect(options.exclude_addons).toEqual(["UBO"]);
+      // os: the host OS — an ephemeral session carries no custom fingerprint,
+      // so camoucore generates one, and the draw must be host-consistent:
+      // cross-OS identities fail the Cloudflare Turnstile login challenge
+      // (controlled A/B on minik, Camoucat 0.5.12: 5/5 Windows fingerprints
+      // failed on the Linux host, 4/4 Linux fingerprints passed).
+      expect(options.os).toBe(detectHostOs());
       expect(options.proxy?.server).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
       expect(options.proxy?.username).toBeTruthy();
       expect(options.proxy?.password).toBeTruthy();

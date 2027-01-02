@@ -187,7 +187,10 @@ export interface PreparedProfile {
    * The full fpgen fingerprint object to pass to the launcher as its
    * `fingerprint` option (camoucore merges it via fromFpgen; a partial object
    * like { seed } is NOT valid there). Generated once at profile creation and
-   * persisted in meta.json, so every restore presents the same identity.
+   * persisted in meta.json, so every restore presents the same identity —
+   * except a restore whose saved fingerprint declares a known OS different
+   * from the host OS, which returns a freshly drawn host-OS fingerprint
+   * instead (the next commit persists it; see prepare()).
    */
   fingerprint: Record<string, unknown>;
   status: BrowserProfileStatus;
@@ -204,6 +207,58 @@ export interface PreparedProfile {
 }
 
 /**
+ * The host OS in Camoucat/fpgen terms, derived from process.platform:
+ * win32 -> "windows", darwin -> "macos", everything else -> "linux".
+ * Exported for the launch options (session-service pins Camoucat's `os`
+ * to it so ephemeral sessions draw a host-consistent identity) and for
+ * the unit tests (the platform parameter keeps them hermetic).
+ */
+export type HostOs = "linux" | "windows" | "macos";
+
+export function detectHostOs(platform: string = process.platform): HostOs {
+  if (platform === "win32") return "windows";
+  if (platform === "darwin") return "macos";
+  return "linux";
+}
+
+/**
+ * The fpgen label a generated fingerprint's top-level `os` field carries
+ * for each host OS ("Linux"/"Windows"/"macOS"). The labels differ from the
+ * HostOs names only by case, which is why fingerprintDeclaredOs compares
+ * case-insensitively. Exported for the unit tests that build fake
+ * fingerprints.
+ */
+export const FPGEN_OS_LABELS: Readonly<Record<HostOs, string>> = {
+  linux: "Linux",
+  windows: "Windows",
+  macos: "macOS",
+};
+
+/**
+ * The OS a stored fingerprint declares — its top-level fpgen `os` field,
+ * compared case-insensitively ("Linux"/"linux" both resolve to "linux") —
+ * or null when the fingerprint carries no recognizable OS. Opaque/partial
+ * fakes ({ seed: ... }) and older profiles without the field are never
+ * migrated on that basis.
+ *
+ * Domain logic on an opaque passthrough object, not DTO-shaped wire input
+ * (AGENTS.md documented exception): the fingerprint is deliberately opaque
+ * to the navigator (drawn by camoucore, merged by the launcher), so its
+ * internal fields are read here only to make the migration decision.
+ */
+export function fingerprintDeclaredOs(fingerprint: Record<string, unknown>): HostOs | null {
+  const raw = fingerprint.os;
+  if (typeof raw !== "string") return null;
+  // Case-insensitive: the fpgen labels (FPGEN_OS_LABELS) differ from these
+  // names only by case, so one lowercased comparison covers both spellings.
+  const lower = raw.toLowerCase();
+  if (lower === "linux") return "linux";
+  if (lower === "windows") return "windows";
+  if (lower === "macos") return "macos";
+  return null;
+}
+
+/**
  * The default fingerprint generator: camoucore's own generateFingerprint
  * (the same function the launcher calls when no fingerprint is passed, so a
  * profile's identity is drawn from exactly the distribution ephemeral
@@ -216,6 +271,16 @@ export interface PreparedProfile {
  * Loaded lazily on first use: importing "camoucat" (sessions.ts does this at
  * module load) is what points fpgen at the configured model dir
  * (CAMOUCAT_FPGEN_DATA); unit tests inject a fake generator instead.
+ *
+ * The draw is pinned to the HOST OS: a controlled A/B on the production
+ * host (minik, Camoucat 0.5.12, bundled UBO excluded) showed cross-OS
+ * identities break the Cloudflare Turnstile login challenge — 5/5 Windows
+ * fingerprints failed on the Linux host (403, no login form) while 4/4
+ * Linux fingerprints passed (403 -> 200, login form rendered); the
+ * OS/platform identity is the discriminator, not the GPU or locale. camoucore
+ * would otherwise happily draw a Windows identity on a Linux host (its
+ * default os set is the host OS plus Windows on Linux), so the condition
+ * is explicit here and in the launch options (session-service.ts).
  */
 let defaultGenerator: (() => Record<string, unknown>) | null = null;
 
@@ -228,10 +293,9 @@ function loadDefaultFingerprintGenerator(): () => Record<string, unknown> {
     if (typeof mod.generateFingerprint !== "function") {
       throw new Error("camoucore generateFingerprint is not available");
     }
-    // No conditions: mirrors the launcher's own default draw in this
-    // deployment (camoucore explicitly supports cross-OS identities on a
-    // Linux host — it adapts prefs for the claimed OS).
-    defaultGenerator = () => mod.generateFingerprint({});
+    // Host-consistent draw (see the section comment above): pin the fpgen
+    // condition to the host OS instead of the unconditional cross-OS draw.
+    defaultGenerator = () => mod.generateFingerprint({ os: detectHostOs() });
   }
   return defaultGenerator;
 }
@@ -519,7 +583,10 @@ export class ProfileStore {
    * - Saved profile present: the meta.json is read through an O_NOFOLLOW open
    *   (symlinked meta refused), shape- and browser-version-checked, the saved
    *   tree is walked with lstat (ANY symlink refuses the restore), then copied
-   *   into a fresh staging dir; status "restored" with the saved fingerprint.
+   *   into a fresh staging dir; status "restored" with the saved fingerprint —
+   *   unless that fingerprint declares a known OS different from the host OS,
+   *   in which case a fresh host-OS fingerprint is drawn and returned instead
+   *   (host-consistent migration, persisted by the next commit; see below).
    *
    * A stale staging dir from a crashed session is removed first — it must
    * never be reused.
@@ -694,11 +761,53 @@ export class ProfileStore {
       }
       throw new ProfileStoreError("profile copy failed", "profile_io");
     }
+    // Host-consistent fingerprint migration: a saved profile whose stored
+    // fingerprint declares a KNOWN OS different from the host OS presents an
+    // identity the host cannot back (the Turnstile A/B in the generator
+    // comment above: Windows fingerprints fail the login challenge on a
+    // Linux host). Keep the profile data/cookies, draw a fresh host-OS
+    // fingerprint with the same generator profile creation uses, and return
+    // it in PreparedProfile — the next commit persists it in meta.json.
+    // Fingerprints without a recognizable os field (opaque { seed: ... }
+    // fakes, older profiles) and fingerprints already matching the host OS
+    // (case-insensitive) are restored unchanged: fingerprint continuity.
+    let fingerprint = meta.fingerprint;
+    const declaredOs = fingerprintDeclaredOs(meta.fingerprint);
+    const hostOs = detectHostOs();
+    if (declaredOs !== null && declaredOs !== hostOs) {
+      let migrated: Record<string, unknown> | null = null;
+      try {
+        const gen = this.generateFingerprintOpt ?? loadDefaultFingerprintGenerator();
+        migrated = gen();
+      } catch (err) {
+        // Best-effort migration: a generator outage must not make a
+        // previously restorable profile unrestorable — fall back to the
+        // saved fingerprint (the pre-migration behavior) and retry on the
+        // next open. Metadata-only log, same shape as the creation-path
+        // fingerprint_generation_failed event.
+        this.log({
+          event: "profile.fingerprint_migration_failed",
+          profileId,
+          sessionId,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+      if (migrated !== null) {
+        fingerprint = migrated;
+        this.log({
+          event: "profile.fingerprint_migrated",
+          profileId,
+          sessionId,
+          fromOs: declaredOs,
+          toOs: hostOs,
+        });
+      }
+    }
     this.log({ event: "profile.prepared", profileId, sessionId, status: "restored" });
     this.liveStagingSessions.add(sessionId);
     return {
       stagingDir,
-      fingerprint: meta.fingerprint,
+      fingerprint,
       status: "restored",
       // The frozen egress identity rides back to the session so a
       // restore prefers it over the incoming per-open values.
